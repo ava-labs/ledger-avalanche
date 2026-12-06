@@ -70,7 +70,9 @@ then run:
   - We typically recommend using `n` or `nvm`
 
 - A valid `rust` toolchain for unit tests
-  - Automatic CI tests against 1.63
+  - The app pins its nightly toolchain in `app/rust/rust-toolchain.toml`.
+    Device builds rebuild `core` with `-Z build-std=core` and use the
+    unstable `panic = "immediate-abort"` release profile.
 
 - Python 3 to sideload on your device
 
@@ -97,6 +99,34 @@ then run:
     ```
 
 ## Running tests
+
+### Static analysis
+
+Run the same host Rust checks as CI, using the app's pinned toolchain:
+
+```sh
+cd app/rust
+cargo clippy --locked --all-targets --features clippy
+cargo clippy --locked --all-targets --manifest-path ../../app-derive/Cargo.toml
+```
+
+Both crates enable Clippy's `all`, `pedantic` and `cargo` groups, plus checks
+for unchecked arithmetic, indexing, unwraps and unreasoned lint suppressions.
+New warning groups are initially advisory: existing warnings must be triaged
+before enabling `-D warnings`. Clippy errors still fail CI.
+
+The C analysis job generates a compilation database in the Ledger builder and
+runs `clang-tidy` over `app/src`, including analyzer, bug-prone and CERT checks.
+Analyzer findings fail CI; other warning groups remain advisory during triage.
+This is separate from the shared formatting workflow, which disables
+`clang-tidy` when using the latest builder. To reproduce it inside that builder:
+
+```sh
+apt-get update
+apt-get install -y bear clang-tidy libnewlib-arm-none-eabi
+bear -- make -j BOLOS_SDK="$NANOSP_SDK"
+find app/src -name '*.c' -print0 | xargs -0 clang-tidy -p .
+```
 
 - Running rust tests (x64)
 

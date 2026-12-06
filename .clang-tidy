@@ -1,6 +1,8 @@
 Checks: "-*,
   clang-diagnostic-*,
   clang-analyzer-*,
+  bugprone-*,
+  cert-*,
   cppcoreguidelines-init-variables,
   google-runtime-int,
   google-readability-avoid-underscore-in-googletest-name,
@@ -12,7 +14,7 @@ Checks: "-*,
   -misc-no-recursion,
   -readability-function-cognitive-complexity,
   -readability-magic-numbers"
-WarningsAsErrors: "*"
+WarningsAsErrors: "clang-analyzer-*"
 CheckOptions:
   - key: readability-identifier-length.MinimumVariableNameLength
     value: 1

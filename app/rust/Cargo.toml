@@ -88,3 +88,18 @@ debug = false
 opt-level = "z"
 overflow-checks = true
 panic = "immediate-abort"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+multiple_crate_versions = "allow"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+absolute_paths = "warn"
+arithmetic_side_effects = "warn"
+indexing_slicing = "warn"
+get_unwrap = "warn"
+exit = "warn"
+dbg_macro = "warn"
+decimal_literal_representation = "warn"
