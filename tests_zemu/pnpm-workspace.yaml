@@ -1,5 +1,7 @@
 overrides:
   flatted: ^3.4.2
+  axios: ^1.20.0
+  ws: ^8.23.0
 
 allowBuilds:
   cpu-features: false
