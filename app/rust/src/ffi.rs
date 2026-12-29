@@ -283,7 +283,14 @@ pub unsafe extern "C" fn _parser_read(ctx: *const parser_context_t) -> u32 {
         }
 
         Instruction::SignAvaxHash => {
+            // parse_hash refuses a 44'/60' root unless blind signing is on
+            // (BlindSignNotEnabled, which C answers with the blind-signing
+            // error screen); a 44'/9000' root needs no setting.
             if let Err(e) = SignHash::parse_hash(data) {
+                // This is the device's FIRST_MESSAGE path. A request that
+                // fails to parse starts no session, and must not leave an
+                // earlier one live.
+                _ = crate::handlers::avax::sign_hash::cleanup_globals();
                 return e as u32;
             }
             *parsed() = Some(Instruction::SignAvaxHash);
@@ -291,6 +298,11 @@ pub unsafe extern "C" fn _parser_read(ctx: *const parser_context_t) -> u32 {
         }
 
         Instruction::SignAvaxMsg => {
+            // The root was stored by the INIT message (_set_root_path), which
+            // accepts both of the app's coin types; messages take 9000' only.
+            if Sign::verify_message_root().is_err() {
+                return ParserError::InvalidPath as u32;
+            }
             let tx = match state_as::<AvaxMessage>(ctx) {
                 Ok(tx) => tx,
                 Err(e) => return e as u32,
@@ -362,7 +374,7 @@ unsafe fn num_items_avax(ctx: *const parser_context_t, num_items: &mut u8) -> u3
         }
 
         Instruction::SignAvaxHash => {
-            *num_items = 1;
+            *num_items = SignUI::NUM_ITEMS;
             ParserError::ParserOk as u32
         }
 
@@ -483,10 +495,9 @@ unsafe fn get_avax_item(
                 return ParserError::NoData as u32;
             }
 
-            let Ok(hash) = SignHash::get_hash() else {
+            let Ok(mut ui) = SignUI::from_session() else {
                 return ParserError::NoData as _;
             };
-            let mut ui = SignUI::new(*hash);
             render_result(
                 zemu_sys::Viewable::render_item(&mut ui, display_idx, key, value, page_idx),
                 page_count,
@@ -727,6 +738,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(miri), file_serial(path))]
     fn avax_msg_is_parsed_into_state_buffer() {
+        set_avax_root_path();
         assert_parsed_into_state(
             Instruction::SignAvaxMsg,
             &avax_msg_data(),
@@ -737,6 +749,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(miri), file_serial(path))]
     fn avax_msg_review_shows_the_whole_message() {
+        set_avax_root_path();
         let text: Vec<u8> = (0..350).map(|i| b'a' + (i % 26) as u8).collect();
         let mut data = b"\x1AAvalanche Signed Message:\n".to_vec();
         data.extend_from_slice(&(text.len() as u32).to_be_bytes());
@@ -938,6 +951,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(miri), file_serial(path))]
     fn render_errors_are_not_reported_as_ok() {
+        set_avax_root_path();
         let data = avax_msg_data();
         let mut state = StateBuffer([0; STATE_SIZE]);
         let mut guarded = GuardedCtx::new(
@@ -971,6 +985,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(miri), file_serial(path))]
     fn get_item_checks_out_pointers() {
+        set_avax_root_path();
         use core::ptr::{null, null_mut};
 
         let data = avax_msg_data();
@@ -1022,6 +1037,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(miri), file_serial(path))]
     fn state_buffer_is_checked() {
+        set_avax_root_path();
         let data = avax_msg_data();
         let len = size_of::<AvaxMessage>();
 
@@ -1189,6 +1205,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(miri), file_serial(path))]
     fn zeroed_state_of_a_failed_parse_is_not_rendered() {
+        set_avax_root_path();
         let good = avax_msg_data();
         let mut bad = good.clone();
         bad[1] ^= 0xff; // not the AVAX message header
@@ -1225,6 +1242,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(miri), file_serial(path))]
     fn parsed_object_is_read_as_its_own_kind_only() {
+        set_avax_root_path();
         let data = avax_msg_data();
         let mut state = StateBuffer([0; STATE_SIZE]);
         let mut guarded = GuardedCtx::new(
@@ -1308,6 +1326,63 @@ mod tests {
         assert_eq!(read(&good), ParserError::ParserOk as u32);
         assert_eq!(approve(), ZxError::Ok as u16);
         assert_ne!(approve(), ZxError::Ok as u16);
+
+        unsafe { _clean_up_hash() };
+    }
+
+    // An AVAX message is only signed under a 44'/9000' root. The INIT
+    // message accepts a 44'/60' root too (C-Chain atomic transactions use
+    // it), and the message review shows no path, so it used to lend the EVM
+    // key to a review that looks like an X/P-Chain one.
+    #[test]
+    #[cfg_attr(not(miri), file_serial(path))]
+    fn avax_message_needs_an_avax_root() {
+        use super::context::_set_tx_hash;
+        use super::sign_hash::_clean_up_hash;
+        use crate::handlers::resources::PATH;
+        use bolos::crypto::bip32::BIP32Path;
+
+        let eth_root = [0x8000_002c_u32, 0x8000_003c, 0x8000_0000];
+        let hash = [0x42u8; 32];
+        let approve = || unsafe { _set_tx_hash(hash.as_ptr(), hash.len() as u16) };
+        let read = |data: &[u8]| {
+            let mut state = StateBuffer([0; STATE_SIZE]);
+            let guarded = GuardedCtx::new(
+                Instruction::SignAvaxMsg,
+                data,
+                &mut state,
+                size_of::<AvaxMessage>(),
+            );
+            unsafe { _parser_read(&guarded.ctx) }
+        };
+        let data = avax_msg_data();
+
+        unsafe { _clean_up_hash() };
+
+        // the INIT message takes the 60' root, the message parse refuses it
+        let mut raw = std::vec![3u8];
+        for c in eth_root {
+            raw.extend_from_slice(&c.to_be_bytes());
+        }
+        assert_eq!(
+            unsafe { _set_root_path(raw.as_ptr(), raw.len() as u16) },
+            ParserError::ParserOk as u32
+        );
+        assert_eq!(read(&data), ParserError::InvalidPath as u32);
+        assert_ne!(approve(), ZxError::Ok as u16);
+
+        // and approval checks the root again
+        set_avax_root_path();
+        assert_eq!(read(&data), ParserError::ParserOk as u32);
+        unsafe {
+            *crate::lock_mut!(PATH).lock(Sign) =
+                Some(BIP32Path::new(eth_root.iter().copied()).unwrap());
+        }
+        assert_ne!(approve(), ZxError::Ok as u16);
+
+        set_avax_root_path();
+        assert_eq!(read(&data), ParserError::ParserOk as u32);
+        assert_eq!(approve(), ZxError::Ok as u16);
 
         unsafe { _clean_up_hash() };
     }

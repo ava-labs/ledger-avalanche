@@ -5,6 +5,7 @@ input_file: app/src/parser/testvectors/add_delegator.json
 ---
 [
     "AddDelegator": "Transaction",
+    "Network": "Local",
     "Transfer": "3.999 AVAX to ",
     "Address": "local1mg47uqd7stkvqrp57ds7m28txra45u2uzkta8n",
     "Validator": "NodeID-NFBbbJ4qCmNaCzeW7sxErhvWqvEQMnYcN",

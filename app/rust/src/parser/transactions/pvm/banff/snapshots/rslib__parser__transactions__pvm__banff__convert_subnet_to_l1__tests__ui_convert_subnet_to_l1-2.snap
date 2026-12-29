@@ -4,7 +4,7 @@ expression: reduced
 ---
 [
     "ConvertSubnetToL1": "Transaction",
-    "Chain ID": "0x3132333435363738212223242526272811121314151617180102030405060708",
+    "Chain ID": "NfebWJbJMmUpduqFCF8i1m5pstbVYLP1gGHbacrevXZMhpVMy",
     "Manager": "0x000000000000000000000000000000000000dead",
     "SubnetID": "SkB92YpWm4UpburLz9tEKZw2i67H3FF6YkjaU4BkFUDTG9Xm",
     "Fee(AVAX)": "0.999999999",

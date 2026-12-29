@@ -22,8 +22,8 @@ use zemu_sys::{Show, ViewError, Viewable};
 
 use crate::{
     constants::{
-        ApduError as Error, BIP32_PATH_SUFFIX_DEPTH, FIRST_MESSAGE, LAST_MESSAGE,
-        MAX_BIP32_PATH_DEPTH,
+        ApduError as Error, BIP32_PATH_ROOT_COIN_ETH, BIP32_PATH_SUFFIX_DEPTH, FIRST_MESSAGE,
+        LAST_MESSAGE, MAX_BIP32_PATH_DEPTH,
     },
     crypto::{Curve, ECCInfoFlags},
     dispatcher::ApduHandler,
@@ -103,6 +103,12 @@ impl Sign {
         Ok((flags, sz, out))
     }
 
+    /// Whether signing a hash under this (already verified) root needs the
+    /// blind-signing setting: only the EVM root, 44'/60', does.
+    pub fn root_requires_blind_sign<const LEN: usize>(root_path: &BIP32Path<LEN>) -> bool {
+        root_path.components().get(1) == Some(&BIP32_PATH_ROOT_COIN_ETH)
+    }
+
     #[inline(never)]
     pub fn parse_hash(data: &[u8]) -> Result<(), ParserError> {
         // the data contains root_path + 32-byte hash
@@ -118,6 +124,17 @@ impl Sign {
         // the root under a HASH left over from an earlier review.
         if rem.len() != Self::SIGN_HASH_SIZE {
             return Err(ParserError::ValueOutOfRange);
+        }
+
+        // Under the 44'/60' root the keys are the user's EVM keys, and a
+        // signed digest can be any EVM transaction or message: that is blind
+        // signing, refused unless the user enabled it. Checking the setting
+        // also arms zxlib's blind-signing warning for the review. The
+        // 44'/9000' root keeps the classic sign-hash flow hosts rely on: no
+        // setting needed and no warning page, but the same review (title,
+        // path, hash) and the same approval before anything is signed.
+        if Self::root_requires_blind_sign(&root_path) && !crate::utils::is_app_mode_blind_sign() {
+            return Err(ParserError::BlindSignNotEnabled);
         }
 
         let mut unsigned_hash = [0; Self::SIGN_HASH_SIZE];
@@ -157,6 +174,7 @@ impl Sign {
 
         let ui = SignUI {
             hash: unsigned_hash,
+            root_path,
         };
 
         crate::show_ui!(unsafe { ui.show(flags) })
@@ -191,17 +209,25 @@ impl Sign {
 
 pub(crate) struct SignUI {
     hash: [u8; Sign::SIGN_HASH_SIZE],
+    root_path: BIP32Path<MAX_BIP32_PATH_DEPTH>,
 }
 
 impl SignUI {
-    pub fn new(hash: [u8; Sign::SIGN_HASH_SIZE]) -> Self {
-        Self { hash }
+    /// Root path, then hash.
+    pub const NUM_ITEMS: u8 = 2;
+
+    /// The review for the session `parse_hash` stored.
+    pub fn from_session() -> Result<Self, Error> {
+        Ok(Self {
+            hash: *Sign::get_hash()?,
+            root_path: *Sign::get_derivation_info()?,
+        })
     }
 }
 
 impl Viewable for SignUI {
     fn num_items(&mut self) -> Result<u8, ViewError> {
-        Ok(1)
+        Ok(Self::NUM_ITEMS)
     }
 
     #[inline(never)]
@@ -212,20 +238,34 @@ impl Viewable for SignUI {
         message: &mut [u8],
         page: u8,
     ) -> Result<u8, ViewError> {
-        use crate::utils::hex_encode;
+        use crate::utils::{bip32_to_str, hex_encode, BIP32_PATH_STR_MAX_LEN};
         use bolos::{pic_str, PIC};
 
-        if item_n != 0 {
-            return Err(ViewError::NoData);
+        match item_n {
+            // The root every signature of this session is derived under: the
+            // coin type says which chain's keys will sign the hash.
+            0 => {
+                let title_content = pic_str!(b"Path");
+                title[..title_content.len()].copy_from_slice(title_content);
+
+                let mut path = [0; BIP32_PATH_STR_MAX_LEN];
+                let size = bip32_to_str(self.root_path.components(), &mut path)
+                    .map_err(|_| ViewError::Unknown)?;
+
+                handle_ui_message(&path[..size], message, page)
+            }
+            1 => {
+                let title_content = pic_str!(b"Hash: ");
+                title[..title_content.len()].copy_from_slice(title_content);
+
+                let mut hex = [0; Sign::SIGN_HASH_SIZE * 2];
+
+                let size = hex_encode(self.hash, &mut hex[..]).map_err(|_| ViewError::Unknown)?;
+
+                handle_ui_message(&hex[..size], message, page)
+            }
+            _ => Err(ViewError::NoData),
         }
-        let title_content = pic_str!(b"Hash: ");
-        title[..title_content.len()].copy_from_slice(title_content);
-
-        let mut hex = [0; Sign::SIGN_HASH_SIZE * 2];
-
-        let size = hex_encode(self.hash, &mut hex[..]).map_err(|_| ViewError::Unknown)?;
-
-        handle_ui_message(&hex[..size], message, page)
     }
 
     fn accept(&mut self, _out: &mut [u8]) -> (usize, u16) {

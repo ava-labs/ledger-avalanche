@@ -5,6 +5,7 @@ input_file: app/src/parser/testvectors/x_export_to_c2.json
 ---
 [
     "ImportTx": "Importing in C-Chain",
+    "Network": "Local",
     "Amount": "0.268435456",
     "To": "0x0000000000000000000000000000000000000000",
     "From ": "X Chain",

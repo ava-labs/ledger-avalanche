@@ -102,6 +102,42 @@ pub fn hex_encode(
     Ok(input.len() * 2)
 }
 
+/// Longest [`bip32_to_str`] output for a path of `MAX_BIP32_PATH_DEPTH`
+/// components: `m`, then `/`, up to 10 digits and `'` per component.
+pub const BIP32_PATH_STR_MAX_LEN: usize = 1 + crate::constants::MAX_BIP32_PATH_DEPTH * 12;
+
+/// Writes BIP32 path components as `m/44'/9000'/0'`, marking hardened
+/// components with `'`, and returns the length written.
+pub fn bip32_to_str(components: &[u32], output: &mut [u8]) -> Result<usize, OutputBufferTooSmall> {
+    const HARDENED: u32 = 0x8000_0000;
+
+    fn put(output: &mut [u8], len: &mut usize, bytes: &[u8]) -> Result<(), OutputBufferTooSmall> {
+        let dst = output
+            .get_mut(*len..*len + bytes.len())
+            .ok_or(OutputBufferTooSmall)?;
+        dst.copy_from_slice(bytes);
+        *len += bytes.len();
+        Ok(())
+    }
+
+    let mut len = 0;
+    put(output, &mut len, &[b'm'])?;
+    for &component in components {
+        let mut digits = itoa::Buffer::new();
+        put(output, &mut len, &[b'/'])?;
+        put(
+            output,
+            &mut len,
+            digits.format(component & !HARDENED).as_bytes(),
+        )?;
+        if component & HARDENED != 0 {
+            put(output, &mut len, &[b'\''])?;
+        }
+    }
+
+    Ok(len)
+}
+
 pub fn bs58_encode(
     input: impl AsRef<[u8]>,
     output: &mut [u8],
@@ -247,5 +283,33 @@ mod maybe_null_terminated_to_string {
         fn to_string_with_check_null(&self) -> Result<String, Utf8Error> {
             (&self[..]).to_string_with_check_null()
         }
+    }
+}
+
+#[cfg(test)]
+mod bip32_to_str_tests {
+    use super::*;
+
+    #[test]
+    fn formats_hardened_and_plain_components() {
+        let mut out = [0u8; BIP32_PATH_STR_MAX_LEN];
+        let len = bip32_to_str(&[0x8000_002c, 0x8000_2328, 0x8000_0000, 1, 7], &mut out)
+            .map_err(|_| ())
+            .unwrap();
+        assert_eq!(&out[..len], b"m/44'/9000'/0'/1/7");
+    }
+
+    #[test]
+    fn longest_path_fits() {
+        let mut out = [0u8; BIP32_PATH_STR_MAX_LEN];
+        let components = [u32::MAX; crate::constants::MAX_BIP32_PATH_DEPTH];
+        let len = bip32_to_str(&components, &mut out).map_err(|_| ()).unwrap();
+        assert_eq!(len, BIP32_PATH_STR_MAX_LEN);
+    }
+
+    #[test]
+    fn too_small_buffer_is_an_error() {
+        let mut out = [0u8; 5];
+        assert!(bip32_to_str(&[0x8000_002c, 0x8000_2328], &mut out).is_err());
     }
 }

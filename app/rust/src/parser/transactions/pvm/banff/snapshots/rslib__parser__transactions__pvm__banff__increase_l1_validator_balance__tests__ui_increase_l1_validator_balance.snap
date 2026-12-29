@@ -4,7 +4,7 @@ expression: reduced
 ---
 [
     "IncreaseL1ValBal": "Transaction",
-    "Validator": "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "Validation ID": "W4exHFQ41XUp8noMjTtReLTLt5X7fBcbNUzERLBHVgnd65HY",
     "Amount(AVAX)": "1",
     "Amount": "0.000000001 AVAX to ",
     "Address": "Anyone can spend",

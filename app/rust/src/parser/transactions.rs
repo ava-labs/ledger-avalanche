@@ -22,6 +22,7 @@ use nom::{
     sequence::tuple,
 };
 
+mod asset_tally;
 mod base_export;
 mod base_import;
 mod base_tx_fields;
@@ -39,6 +40,8 @@ mod pvm;
 
 use crate::checked_add;
 use crate::handlers::handle_ui_message;
+use crate::parser::outputs::render_units_of_asset;
+use asset_tally::Flows;
 use crate::parser::transactions::base_tx_fields::MAX_MEMO_LEN;
 use crate::parser::{
     DisplayableItem, ExportTx as EvmExport, ImportTx as EvmImport, ObjectList, Output,
@@ -94,8 +97,8 @@ cfg_if! {
 use self::pvm::PvmBaseTx;
 
 use super::{
-    ChainId, FromBytes, NetworkInfo, ParserError, AVM_EXPORT_TX, AVM_IMPORT_TX, AVM_OPERATION_TX,
-    EVM_EXPORT_TX, TRANSFER_TX,
+    ChainId, FromBytes, NetworkId, NetworkInfo, ParserError, AVM_EXPORT_TX, AVM_IMPORT_TX,
+    AVM_OPERATION_TX, EVM_EXPORT_TX, TRANSFER_TX,
 };
 
 #[cfg(feature = "create-asset")]
@@ -131,6 +134,7 @@ impl TryFrom<(u32, NetworkInfo)> for Transaction__Type {
 
     fn try_from(value: (u32, NetworkInfo)) -> Result<Self, Self::Error> {
         crate::sys::zemu_log_stack("TransactionType::TryFrom\x00");
+        let chain_id = value.1.chain_id;
         let tx_type = match value.0 {
             PVM_EXPORT_TX => Transaction__Type::PExport,
             PVM_IMPORT_TX => Transaction__Type::PImport,
@@ -188,6 +192,25 @@ impl TryFrom<(u32, NetworkInfo)> for Transaction__Type {
             }
             _ => return Err(ParserError::InvalidTransactionType),
         };
+
+        // A type ID only names a transaction on the chain whose codec defines
+        // it: the P-Chain and X-Chain number their types independently, and
+        // several IDs mean different things on each. Only CExport, CImport
+        // and CreateAsset were checked; any other type parsed on whatever
+        // chain the header named, and the review never shows the chain.
+        let expected_chain = match tx_type {
+            Transaction__Type::CExport | Transaction__Type::CImport => ChainId::CChain,
+            Transaction__Type::XImport
+            | Transaction__Type::XExport
+            | Transaction__Type::XOperation
+            | Transaction__Type::Transfer => ChainId::XChain,
+            #[cfg(feature = "create-asset")]
+            Transaction__Type::XAsset => ChainId::XChain,
+            _ => ChainId::PChain,
+        };
+        if chain_id != expected_chain {
+            return Err(ParserError::InvalidChainId);
+        }
 
         Ok(tx_type)
     }
@@ -348,10 +371,16 @@ impl<'b> Transaction<'b> {
     /// avalanchego burns any excess, and 1e12 units of a token spent into a
     /// transaction with only AVAX outputs reviewed like a plain AVAX transfer.
     /// The one legitimate burn, TransformSubnet's reward pool, is allowed.
-    /// Only checked where the network's AVAX asset id is known.
+    ///
+    /// Where the network's AVAX asset id is not known (custom and devnet
+    /// networks), nothing tells AVAX from another asset, so nothing is
+    /// assumed to be AVAX: every amount shows its asset, and the fee screen
+    /// becomes one Burned screen per asset (see num_items). There, refuse a
+    /// transaction producing more of an asset than it consumes, see
+    /// check_asset_flows.
     fn check_non_avax_flows(&self) -> Result<(), ParserError> {
         let Some(avax) = self.avax_asset_id() else {
-            return Ok(());
+            return self.check_asset_flows();
         };
 
         let mut result = Ok(());
@@ -385,6 +414,50 @@ impl<'b> Transaction<'b> {
             }
         });
         result
+    }
+
+    /// Where AVAX is not known: refuse a transaction whose per-asset sums
+    /// overflow, or that produces more of some asset than it consumes. What
+    /// remains burns a non-negative amount of each asset, which the Burned
+    /// screens show. Any number of assets is accepted.
+    #[inline(never)]
+    fn check_asset_flows(&self) -> Result<(), ParserError> {
+        asset_tally::check_balanced(&AllFlows(self))
+    }
+
+    /// Walk the stake outputs (all produced), for the types that show a
+    /// total stake; false, walking nothing, for every other type.
+    fn visit_stake<F: FnMut(bool, [u8; 32], u64)>(&self, f: &mut F) -> bool {
+        fn outs<'b, F: FnMut(bool, [u8; 32], u64)>(
+            stake: &ObjectList<'b, TransferableOutput<'b, crate::parser::PvmOutput<'b>>>,
+            f: &mut F,
+        ) -> bool {
+            stake.iterate_with(|o| {
+                if let Some(amount) = o.amount() {
+                    f(false, *o.asset_id().id(), amount)
+                }
+            });
+            true
+        }
+
+        match self {
+            #[cfg(feature = "add-validator")]
+            Self::Validator(tx) => outs(&tx.stake, f),
+            #[cfg(feature = "add-delegator")]
+            Self::Delegator(tx) => outs(&tx.stake, f),
+            #[cfg(feature = "banff")]
+            Self::PermissionlessValidator(tx) => outs(&tx.stake, f),
+            #[cfg(feature = "banff")]
+            Self::PermissionlessDelegator(tx) => outs(&tx.stake, f),
+            #[cfg(feature = "banff")]
+            Self::AutoRenewedValidator(tx) => outs(&tx.stake, f),
+            _ => false,
+        }
+    }
+
+    /// Whether the type shows a total stake (the types visit_stake walks)
+    fn has_stake(&self) -> bool {
+        self.visit_stake(&mut |_, _, _| {})
     }
 
     // the AVAX asset id on the transaction's network, if known
@@ -893,6 +966,87 @@ impl Transaction<'_> {
         }
     }
 
+    /// The header every transaction type starts with.
+    fn header(&self) -> &Header<'_> {
+        match self {
+            Self::XImport(tx) => &tx.0.tx_header,
+            Self::XExport(tx) => &tx.0.tx_header,
+            Self::XOperation(tx) => &tx.tx_header,
+            Self::PImport(tx) => &tx.0.tx_header,
+            Self::PExport(tx) => &tx.0.tx_header,
+            Self::CImport(tx) => &tx.tx_header,
+            Self::CExport(tx) => &tx.tx_header,
+            Self::Transfer(tx) => &tx.header,
+            Self::PBase(tx) => &tx.header,
+            #[cfg(feature = "create-asset")]
+            Self::XAsset(tx) => &tx.tx_header,
+            #[cfg(feature = "add-validator")]
+            Self::Validator(tx) => &tx.tx_header,
+            #[cfg(feature = "add-subnet-validator")]
+            Self::SubnetValidator(tx) => &tx.tx_header,
+            #[cfg(feature = "add-delegator")]
+            Self::Delegator(tx) => &tx.tx_header,
+            #[cfg(feature = "create-chain")]
+            Self::CreateChain(tx) => &tx.tx_header,
+            #[cfg(feature = "create-subnet")]
+            Self::CreateSubnet(tx) => &tx.tx_header,
+            #[cfg(feature = "banff")]
+            Self::RemoveSubnetValidator(tx) => &tx.tx_header,
+            #[cfg(feature = "banff")]
+            Self::TransformSubnet(tx) => &tx.tx_header,
+            #[cfg(feature = "banff")]
+            Self::PermissionlessValidator(tx) => &tx.tx_header,
+            #[cfg(feature = "banff")]
+            Self::PermissionlessDelegator(tx) => &tx.tx_header,
+            #[cfg(feature = "banff")]
+            Self::ConvertSubnetToL1(tx) => &tx.tx_header,
+            #[cfg(feature = "banff")]
+            Self::IncreaseL1ValidatorBalance(tx) => &tx.tx_header,
+            #[cfg(feature = "banff")]
+            Self::DisableL1Validator(tx) => &tx.tx_header,
+            #[cfg(feature = "banff")]
+            Self::SetL1ValidatorWeight(tx) => &tx.tx_header,
+            #[cfg(feature = "banff")]
+            Self::RegisterL1Validator(tx) => &tx.tx_header,
+            #[cfg(feature = "banff")]
+            Self::AutoRenewedValidator(tx) => &tx.tx_header,
+            #[cfg(feature = "banff")]
+            Self::SetAutoRenewedValidatorConfig(tx) => &tx.tx_header,
+        }
+    }
+
+    /// Off mainnet, a Network screen follows the transaction type. The
+    /// network was otherwise only implied by the address prefix, and not at
+    /// all on screens without an address.
+    fn network_items(&self) -> u8 {
+        match self.header().network_id() {
+            Ok(NetworkId::Mainnet) => 0,
+            _ => 1,
+        }
+    }
+
+    fn render_network(
+        &self,
+        title: &mut [u8],
+        message: &mut [u8],
+        page: u8,
+    ) -> Result<u8, zemu_sys::ViewError> {
+        use bolos::{pic_str, PIC};
+
+        let label = pic_str!(b"Network");
+        title[..label.len()].copy_from_slice(label);
+
+        let name: &[u8] = match self.header().network_id() {
+            Ok(NetworkId::Mainnet) => pic_str!(b"Mainnet"),
+            Ok(NetworkId::Fuji) => pic_str!(b"Fuji"),
+            Ok(NetworkId::Local) => pic_str!(b"Local"),
+            Ok(NetworkId::Custom) => pic_str!(b"Custom"),
+            Ok(NetworkId::Devnet) => pic_str!(b"Devnet"),
+            Err(_) => return Err(ViewError::Unknown),
+        };
+        handle_ui_message(name, message, page)
+    }
+
     fn memo_items(&self) -> u8 {
         match self.memo() {
             Some(memo) if !memo.is_empty() => 1,
@@ -931,13 +1085,261 @@ impl Transaction<'_> {
     }
 }
 
+/// A screen of the transaction's own items, once the screens that assume AVAX
+/// are replaced where the network's AVAX asset id is not known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+enum Screen {
+    /// item n of the inner transaction
+    Inner(u8),
+    /// the nth Burned screen, in place of the fee
+    Burned(u8),
+    /// the nth Total stake screen, in place of the total stake in AVAX
+    TotalStake(u8),
+}
+
+/// Where the network's AVAX asset id is not known: the inner Fee screen is
+/// replaced by `burned` screens, and the inner Total stake screen, where the
+/// type has one, by as many screens as `stake` says.
+#[derive(Clone, Copy)]
+struct Expansion {
+    fee_at: u8,
+    burned: u8,
+    // (inner item, screens)
+    stake: Option<(u8, u8)>,
+}
+
+impl Expansion {
+    /// Which screen content item `n` is: the replaced screens are walked in
+    /// item order, each standing for one inner item.
+    fn locate(&self, n: u8) -> Result<Screen, ViewError> {
+        let fee = (self.fee_at, self.burned, false);
+        let mut slots = [Some(fee), self.stake.map(|(at, count)| (at, count, true))];
+        if let [Some(a), Some(b)] = slots {
+            if b.0 < a.0 {
+                slots.swap(0, 1);
+            }
+        }
+
+        // inner item = content item + shift
+        let n = n as i16;
+        let mut shift = 0i16;
+        for (at, count, is_stake) in slots.iter().flatten() {
+            let start = *at as i16 - shift;
+            if n < start {
+                break;
+            }
+            let k = n - start;
+            if k < *count as i16 {
+                let k = k as u8;
+                return Ok(if *is_stake {
+                    Screen::TotalStake(k)
+                } else {
+                    Screen::Burned(k)
+                });
+            }
+            shift += 1 - *count as i16;
+        }
+        u8::try_from(n + shift)
+            .map(Screen::Inner)
+            .map_err(|_| ViewError::Unknown)
+    }
+}
+
+/// Every flow of a transaction, as visit_flows walks them
+struct AllFlows<'t, 'b>(&'t Transaction<'b>);
+
+impl Flows for AllFlows<'_, '_> {
+    fn visit<F: FnMut(bool, [u8; 32], u64)>(&self, f: &mut F) {
+        self.0.visit_flows(f)
+    }
+}
+
+/// A transaction's stake outputs, as visit_stake walks them
+struct StakeFlows<'t, 'b>(&'t Transaction<'b>);
+
+impl Flows for StakeFlows<'_, '_> {
+    fn visit<F: FnMut(bool, [u8; 32], u64)>(&self, f: &mut F) {
+        self.0.visit_stake(f);
+    }
+}
+
+impl Transaction<'_> {
+    /// The inner item index of the type's Fee screen: the last one, but for
+    /// the three types that show more after it.
+    fn fee_item(&self) -> Result<u8, ViewError> {
+        match self {
+            #[cfg(feature = "banff")]
+            Self::TransformSubnet(tx) => tx.fee_item(),
+            #[cfg(feature = "banff")]
+            Self::RegisterL1Validator(tx) => tx.fee_item(),
+            #[cfg(feature = "banff")]
+            Self::ConvertSubnetToL1(tx) => tx.fee_item(),
+            _ => self
+                .inner_num_items()?
+                .checked_sub(1)
+                .ok_or(ViewError::Unknown),
+        }
+    }
+
+    /// The inner item index of the type's "Total stake(AVAX)" screen, for
+    /// the types that have one (the same ones visit_stake covers).
+    fn total_stake_item(&self) -> Result<Option<u8>, ViewError> {
+        match self {
+            #[cfg(feature = "add-validator")]
+            Self::Validator(tx) => tx.total_stake_item().map(Some),
+            #[cfg(feature = "add-delegator")]
+            Self::Delegator(tx) => tx.total_stake_item().map(Some),
+            #[cfg(feature = "banff")]
+            Self::PermissionlessValidator(tx) => tx.total_stake_item().map(Some),
+            #[cfg(feature = "banff")]
+            Self::PermissionlessDelegator(tx) => tx.total_stake_item().map(Some),
+            #[cfg(feature = "banff")]
+            Self::AutoRenewedValidator(tx) => tx.total_stake_item().map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// One Burned screen per asset that burns something, or a single one
+    /// saying 0 when none does. More than fit an item count (u8) make the
+    /// review fail to build, so the transaction is refused then.
+    #[inline(never)]
+    fn burned_screens(&self) -> Result<u8, ViewError> {
+        let burning =
+            asset_tally::count_burning(&AllFlows(self)).map_err(|_| ViewError::Unknown)?;
+        u8::try_from(burning.max(1)).map_err(|_| ViewError::Unknown)
+    }
+
+    /// One Total stake screen per staked asset, or a single one saying 0
+    /// when nothing is staked. Bounded like burned_screens.
+    #[inline(never)]
+    fn total_stake_screens(&self) -> Result<u8, ViewError> {
+        if !self.has_stake() {
+            return Err(ViewError::Unknown);
+        }
+        let staked =
+            asset_tally::count_assets(&StakeFlows(self)).map_err(|_| ViewError::Unknown)?;
+        u8::try_from(staked.max(1)).map_err(|_| ViewError::Unknown)
+    }
+
+    /// None where the network's AVAX asset id is known: every screen is the
+    /// inner transaction's, unchanged.
+    ///
+    /// Where it is not, nothing can be assumed to be AVAX. The fee, which
+    /// each type computes as AVAX in minus AVAX out (every asset in minus
+    /// every asset out there) and shows in AVAX, gives way to one Burned
+    /// screen per asset; so does the total stake, summed over every staked
+    /// asset and shown in AVAX, to one Total stake screen per asset.
+    fn expansion(&self) -> Result<Option<Expansion>, ViewError> {
+        if self.avax_asset_id().is_some() {
+            return Ok(None);
+        }
+        let stake = match self.total_stake_item()? {
+            Some(at) => Some((at, self.total_stake_screens()?)),
+            None => None,
+        };
+        Ok(Some(Expansion {
+            fee_at: self.fee_item()?,
+            burned: self.burned_screens()?,
+            stake,
+        }))
+    }
+
+    /// The number of the transaction's own items, with the replaced screens
+    /// expanded
+    fn content_items(&self, expansion: Option<&Expansion>) -> Result<u8, ViewError> {
+        let inner = self.inner_num_items()?;
+        let Some(exp) = expansion else {
+            return Ok(inner);
+        };
+
+        // each replaced screen was one inner item
+        let mut items = inner
+            .checked_sub(1)
+            .and_then(|n| n.checked_add(exp.burned))
+            .ok_or(ViewError::Unknown)?;
+        if let Some((_, count)) = exp.stake {
+            items = items
+                .checked_sub(1)
+                .and_then(|n| n.checked_add(count))
+                .ok_or(ViewError::Unknown)?;
+        }
+        Ok(items)
+    }
+
+    /// "Burned": "<amount> units of asset <id>", for the nth asset the
+    /// transaction burns any of: what it consumes of it minus what it
+    /// produces, outputs it stakes or exports included. "0" when it burns
+    /// nothing of any asset.
+    #[inline(never)]
+    fn render_burned(
+        &self,
+        n: u8,
+        title: &mut [u8],
+        message: &mut [u8],
+        page: u8,
+    ) -> Result<u8, ViewError> {
+        use bolos::{pic_str, PIC};
+
+        let label = pic_str!(b"Burned");
+        let flows = AllFlows(self);
+        let nth = asset_tally::nth_burning(&flows, n as usize).map_err(|_| ViewError::Unknown)?;
+        match nth {
+            Some((asset, amount)) => {
+                render_units_of_asset(label, amount, &asset, title, message, page)
+            }
+            None if n == 0
+                && asset_tally::count_burning(&flows).map_err(|_| ViewError::Unknown)? == 0 =>
+            {
+                title[..label.len()].copy_from_slice(label);
+                handle_ui_message(pic_str!(b"0"), message, page)
+            }
+            None => Err(ViewError::NoData),
+        }
+    }
+
+    /// "Total stake": "<amount> units of asset <id>", for the nth asset in
+    /// the stake outputs. "0" when there are none.
+    #[inline(never)]
+    fn render_total_stake(
+        &self,
+        n: u8,
+        title: &mut [u8],
+        message: &mut [u8],
+        page: u8,
+    ) -> Result<u8, ViewError> {
+        use bolos::{pic_str, PIC};
+
+        let label = pic_str!(b"Total stake");
+        if !self.has_stake() {
+            return Err(ViewError::NoData);
+        }
+        let flows = StakeFlows(self);
+        let nth = asset_tally::nth_produced(&flows, n as usize).map_err(|_| ViewError::Unknown)?;
+        match nth {
+            Some((asset, amount)) => {
+                render_units_of_asset(label, amount, &asset, title, message, page)
+            }
+            None if n == 0
+                && asset_tally::count_assets(&flows).map_err(|_| ViewError::Unknown)? == 0 =>
+            {
+                title[..label.len()].copy_from_slice(label);
+                handle_ui_message(pic_str!(b"0"), message, page)
+            }
+            None => Err(ViewError::NoData),
+        }
+    }
+}
+
 impl DisplayableItem for Transaction<'_> {
     fn num_items(&self) -> Result<u8, zemu_sys::ViewError> {
         // The memo is a transaction-level field, so it is counted here rather
         // than in each of the twenty-two types that carry BaseTxFields.
+        let expansion = self.expansion()?;
         checked_add!(
             ViewError::Unknown,
-            self.inner_num_items()?,
+            self.content_items(expansion.as_ref())?,
+            self.network_items(),
             self.memo_items()
         )
     }
@@ -949,11 +1351,27 @@ impl DisplayableItem for Transaction<'_> {
         message: &mut [u8],
         page: u8,
     ) -> Result<u8, zemu_sys::ViewError> {
-        let inner = self.inner_num_items()?;
-        if self.memo_items() == 1 && item_n == inner {
+        // The Network screen, when there is one, is item 1, right after the
+        // transaction type.
+        let item_n = match (self.network_items(), item_n) {
+            (1, 1) => return self.render_network(title, message, page),
+            (1, n) if n > 1 => n - 1,
+            (_, n) => n,
+        };
+        let expansion = self.expansion()?;
+        let content = self.content_items(expansion.as_ref())?;
+        if self.memo_items() == 1 && item_n == content {
             return self.render_memo(title, message, page);
         }
-        self.render_inner_item(item_n, title, message, page)
+
+        let Some(expansion) = expansion else {
+            return self.render_inner_item(item_n, title, message, page);
+        };
+        match expansion.locate(item_n)? {
+            Screen::Inner(n) => self.render_inner_item(n, title, message, page),
+            Screen::Burned(n) => self.render_burned(n, title, message, page),
+            Screen::TotalStake(n) => self.render_total_stake(n, title, message, page),
+        }
     }
 }
 
@@ -1067,6 +1485,156 @@ mod tests {
 
             unsafe { with_leaked(input, test) };
         });
+    }
+
+    /// Every screen of `tx` as (title, message), all pages joined
+    #[cfg(feature = "full")]
+    fn all_screens(tx: &Transaction<'_>) -> Vec<(String, String)> {
+        let items = DisplayableItem::num_items(tx).expect("num_items");
+        (0..items)
+            .map(|item| {
+                let mut title = [0u8; 18];
+                let mut message = [0u8; 1024];
+                let pages = DisplayableItem::render_item(tx, item, &mut title, &mut message, 0)
+                    .unwrap_or_else(|e| panic!("item {} of {} failed: {:?}", item, items, e));
+                let mut text = String::new();
+                for page in 0..pages {
+                    message.fill(0);
+                    DisplayableItem::render_item(tx, item, &mut title, &mut message, page)
+                        .expect("page renders");
+                    let end = message
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(message.len());
+                    text.push_str(core::str::from_utf8(&message[..end]).expect("ascii"));
+                }
+                let end = title.iter().position(|&b| b == 0).unwrap_or(title.len());
+                (String::from_utf8(title[..end].to_vec()).unwrap(), text)
+            })
+            .collect()
+    }
+
+    /// The inner Fee and Total stake screens that Transaction replaces where
+    /// AVAX is not known must be where fee_item and total_stake_item say,
+    /// on every vector; and on a custom network every vector must render
+    /// in full with nothing in AVAX, one Burned screen per burning asset in
+    /// place of the fee.
+    #[test]
+    #[cfg(feature = "full")]
+    #[cfg_attr(miri, ignore)]
+    fn replaced_screens_are_located_and_rendered() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/parser/testvectors");
+        let mut paths = std::fs::read_dir(&dir)
+            .expect("testvectors dir")
+            .map(|entry| entry.expect("dir entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect::<Vec<_>>();
+        paths.sort();
+
+        let title_of = |tx: &Transaction<'_>, item: u8| {
+            let mut title = [0u8; 18];
+            let mut message = [0u8; 1024];
+            tx.render_inner_item(item, &mut title, &mut message, 0)
+                .unwrap_or_else(|e| panic!("inner item {} failed: {:?}", item, e));
+            let end = title.iter().position(|&b| b == 0).unwrap_or(title.len());
+            String::from_utf8(title[..end].to_vec()).unwrap()
+        };
+
+        let mut custom_parsed = 0;
+        for path in paths {
+            let file = std::fs::File::open(&path).expect("open vector");
+            let data: Vec<u8> = serde_json::from_reader(file).expect("vector is a byte array");
+            let tx = Transaction::new(&data).expect("vector parses");
+
+            assert!(
+                title_of(&tx, tx.fee_item().unwrap()).starts_with("Fee"),
+                "{:?}: fee_item",
+                path
+            );
+            match tx.total_stake_item().unwrap() {
+                Some(at) => assert!(
+                    title_of(&tx, at).starts_with("Total stake"),
+                    "{:?}: total_stake_item",
+                    path
+                ),
+                None => assert!(!tx.has_stake(), "{:?}", path),
+            }
+
+            let mut custom = data.clone();
+            custom[6..10].copy_from_slice(&1337u32.to_be_bytes());
+            let tx = match Transaction::new(&custom) {
+                Ok(tx) => tx,
+                // a Warp message is bound to its original network
+                Err(ParserError::InvalidNetworkId) => continue,
+                Err(e) => panic!("{:?} on a custom network: {:?}", path, e),
+            };
+            custom_parsed += 1;
+
+            let screens = all_screens(&tx);
+            let burned = asset_tally::count_burning(&AllFlows(&tx)).unwrap().max(1);
+            assert_eq!(
+                screens.iter().filter(|(t, _)| t == "Burned").count(),
+                burned,
+                "{:?}: {:#?}",
+                path,
+                screens
+            );
+            for (title, message) in &screens {
+                assert!(!title.starts_with("Fee"), "{:?}: {:#?}", path, screens);
+                assert!(title != "Total stake(AVAX)", "{:?}: {:#?}", path, screens);
+                // Only declared balances, which are AVAX by definition, say
+                // AVAX; no amount summed over outputs does.
+                if !title.contains("Balance") && !title.contains("Amount(AVAX)") {
+                    assert!(!message.contains("AVAX"), "{:?}: {:#?}", path, screens);
+                }
+            }
+            if tx.has_stake() {
+                assert_eq!(
+                    screens.iter().filter(|(t, _)| t == "Total stake").count(),
+                    asset_tally::count_assets(&StakeFlows(&tx)).unwrap().max(1),
+                    "{:?}: {:#?}",
+                    path,
+                    screens
+                );
+            }
+        }
+        assert!(
+            custom_parsed > 30,
+            "only {} vectors parse on a custom network",
+            custom_parsed
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "full")]
+    fn screen_expansion_maps_every_item_once() {
+        // a fee at inner item 7 becomes 3 screens, a total stake at inner
+        // item 4 becomes 2: 10 inner items are 13 screens
+        let exp = Expansion {
+            fee_at: 7,
+            burned: 3,
+            stake: Some((4, 2)),
+        };
+        let screens: Vec<_> = (0..13).map(|n| exp.locate(n).unwrap()).collect();
+        use Screen::*;
+        assert_eq!(
+            screens,
+            [
+                Inner(0),
+                Inner(1),
+                Inner(2),
+                Inner(3),
+                TotalStake(0),
+                TotalStake(1),
+                Inner(5),
+                Inner(6),
+                Burned(0),
+                Burned(1),
+                Burned(2),
+                Inner(8),
+                Inner(9),
+            ]
+        );
     }
 
     /// Every address of every base output `tx` signs, encoded with `hrp`.

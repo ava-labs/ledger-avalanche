@@ -75,6 +75,17 @@ impl Sign {
         Ok(())
     }
 
+    /// Verify that the stored root may sign an AVAX message: 44'/9000' only.
+    ///
+    /// The message review shows neither the path nor the chain whose keys
+    /// sign it. The JS SDK refuses any other coin type for messages, and
+    /// C-Chain messages are signed through the Ethereum personal_sign flow,
+    /// so a 44'/60' root here only ever lent the EVM key to a review that
+    /// looks like an X/P-Chain one.
+    pub fn verify_message_root() -> Result<(), Error> {
+        super::verify_message_root_path(Self::get_derivation_info()?)
+    }
+
     pub fn disable_outputs(
         list: &mut ObjectList<PathWrapper<BIP32_PATH_SUFFIX_DEPTH>>,
         tx: &mut Transaction,

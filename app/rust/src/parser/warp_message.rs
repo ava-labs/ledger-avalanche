@@ -12,7 +12,9 @@ use nom::{
 #[cfg_attr(test, derive(Debug))]
 pub struct WarpMessage<'b> {
     pub codec_id: u16,
-    pub network_id: NetworkId,
+    /// Raw, so it can be compared with the enclosing transaction's network
+    /// (NetworkId folds every custom network into one value).
+    pub network_id: u32,
     pub source_chain_id: &'b [u8; 32],
     pub payload: AddressedCall<'b>,
 }
@@ -35,8 +37,7 @@ impl<'b> FromBytes<'b> for WarpMessage<'b> {
 
         // networkID (4 bytes)
         let (rem, network_id) = be_u32(rem)?;
-        let network_id =
-            NetworkId::try_from(network_id).map_err(|_| ParserError::InvalidNetworkId)?;
+        NetworkId::try_from(network_id).map_err(|_| ParserError::InvalidNetworkId)?;
 
         // sourceChainId (32 bytes)
         let (rem, source_chain_id) = take(32usize)(rem)?;

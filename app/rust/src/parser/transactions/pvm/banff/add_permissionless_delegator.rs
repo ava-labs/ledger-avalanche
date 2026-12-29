@@ -194,6 +194,16 @@ impl DisplayableItem for AddPermissionlessDelegatorTx<'_> {
 }
 
 impl<'b> AddPermissionlessDelegatorTx<'b> {
+    /// The item index of the validator's "Total stake" screen in
+    /// render_item: item 3 of the validator, which follows the header, the
+    /// base outputs, and the subnet id shown after the validator's first
+    /// item. Transaction replaces that screen where the network's AVAX
+    /// asset id is not known.
+    pub fn total_stake_item(&self) -> Result<u8, ViewError> {
+        5u8.checked_add(self.base_tx.base_outputs_num_items()?)
+            .ok_or(ViewError::Unknown)
+    }
+
     pub fn disable_output_if(&mut self, address: &[u8]) {
         // for this stake transaction, transfer information
         // is not important so even if there is only one
@@ -444,6 +454,40 @@ mod tests {
     use super::*;
 
     include!("testvectors/add_permissionless_delegator.rs");
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn total_stake_and_fee_are_where_transaction_expects_them() {
+        use crate::parser::tx_builder::render_all;
+        use crate::parser::Transaction;
+
+        let mut on_custom = 0;
+        for data in [SAMPLE, SIMPLE_ADD_PERMISSIONLESS_DELEGATOR, SIMPLE_ADD_SUBNET_PERMISSIONLESS_DELEGATOR] {
+            let (_, tx) = AddPermissionlessDelegatorTx::from_bytes(data).unwrap();
+            let title = |item: u8| {
+                let mut page = Page::<18, 1024>::default();
+                tx.render_item(item, &mut page.title, &mut page.message, 0)
+                    .unwrap();
+                let end = page.title.iter().position(|&b| b == 0).unwrap_or(18);
+                String::from_utf8(page.title[..end].to_vec()).unwrap()
+            };
+            assert_eq!(title(tx.total_stake_item().unwrap()), "Total stake(AVAX)");
+            assert_eq!(title(tx.num_items().unwrap() - 1), "Fee(AVAX)");
+
+            // Where AVAX is not known Transaction replaces both screens
+            let mut custom = std::vec![0u8, 0];
+            custom.extend_from_slice(data);
+            custom[6..10].copy_from_slice(&1337u32.to_be_bytes());
+            if let Ok(tx) = Transaction::new(&custom) {
+                on_custom += 1;
+                let shown = render_all(&tx);
+                assert!(shown.iter().any(|s| s.starts_with("Total stake: ")), "{:#?}", shown);
+                assert!(shown.iter().any(|s| s.starts_with("Burned: ")), "{:#?}", shown);
+                assert!(!shown.iter().any(|s| s.contains("AVAX")), "{:#?}", shown);
+            }
+        }
+        assert!(on_custom > 0);
+    }
 
     #[test]
     #[cfg_attr(miri, ignore)]

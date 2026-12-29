@@ -47,6 +47,16 @@ use crate::constants::{
 /// - component 1 equals one of [`BIP32_PATH_ROOT_1`] (9000') or
 ///   [`BIP32_PATH_ROOT_COIN_ETH`] (60')
 /// - every component is hardened
+/// A root that may sign an AVAX message: a canonical AVAX root
+/// ([`verify_avax_root_path`]) with the X/P-Chain coin type, 44'/9000'.
+pub fn verify_message_root_path<const LEN: usize>(path: &BIP32Path<LEN>) -> Result<(), Error> {
+    verify_avax_root_path(path)?;
+    if path.components()[1] != BIP32_PATH_ROOT_1 {
+        return Err(Error::DataInvalid);
+    }
+    Ok(())
+}
+
 pub fn verify_avax_root_path<const LEN: usize>(path: &BIP32Path<LEN>) -> Result<(), Error> {
     const HARDENED: u32 = 0x8000_0000;
 

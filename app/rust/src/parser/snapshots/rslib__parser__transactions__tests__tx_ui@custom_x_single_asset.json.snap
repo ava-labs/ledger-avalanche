@@ -1,0 +1,14 @@
+---
+source: src/parser/transactions.rs
+expression: reduced
+input_file: src/parser/testvectors/custom_x_single_asset.json
+---
+[
+    "Transfer": "Transaction",
+    "Network": "Custom",
+    "Transfer": "10000000000 units of asset U8iRqJoiJm8xZHAacmvYyZVwqQx6uDNtQeP3CQ6fcgQk3JqnK to ",
+    "Address": "custom1vd3kxcmrvd3kxcmrvd3kxcmrvd3kxcmrgwq0vz",
+    "Transfer": "89999000000 units of asset U8iRqJoiJm8xZHAacmvYyZVwqQx6uDNtQeP3CQ6fcgQk3JqnK to ",
+    "Address": "custom1qurswpc8qurswpc8qurswpc8qurswpc84tcf7f",
+    "Burned": "1000000 units of asset U8iRqJoiJm8xZHAacmvYyZVwqQx6uDNtQeP3CQ6fcgQk3JqnK",
+]

@@ -1,17 +1,23 @@
 ---
 source: src/parser/transactions.rs
-assertion_line: 787
+assertion_line: 1174
 expression: reduced
 input_file: src/parser/testvectors/register_l1_validator.json
 ---
 [
     "RegisterL1Val": "Transaction",
+    "Network": "Fuji",
     "Validator": "NodeID-KUhfajVUcCf2g5UXsZ1EXZpFYryppFRcZ",
     "Weight": "1",
     "Balance (AVAX)": "0.1",
+    "SubnetID": "WtgzmeHAS2kFzai9gfUxr5qLtrETRLBMHECFYfF6UfVzjmKZC",
+    "Signer": "0x843e3dfd65055b27ff3410ea0d71a6a0f880d407ca3ecc4ea15399016a2697a555a126759d03cdb43525ed52d2a20972",
+    "Expiry": "2025-05-22 23:58:51 UTC",
+    "Source chain": "Aw8HZ4Cq8HG9iigBQPu7di5hpm2VN14PE5y6c1rKtQKJX3Q7n",
+    "Source address": "0xfacade0000000000000000000000000000000000",
     "Amount": "0.81172349 AVAX to ",
     "Address": "fuji10mt50ctwf38jkatca7a404u0af0njcx2gwzzy8",
     "Fee(AVAX)": "0.00004679",
-    "Rem Addr": "0xdd9103b686299295f518f33ea3b6e767d06ead89",
-    "Disabler": "0xdd9103b686299295f518f33ea3b6e767d06ead89",
+    "Rem Addr": "fuji1mkgs8d5x9xfftagc7vl28dh8vlgxatvfkx034v",
+    "Disabler": "fuji1mkgs8d5x9xfftagc7vl28dh8vlgxatvfkx034v",
 ]

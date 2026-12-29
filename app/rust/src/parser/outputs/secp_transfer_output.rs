@@ -25,17 +25,20 @@ use crate::{
     checked_add,
     handlers::handle_ui_message,
     parser::{
-        nano_avax_to_fp_str,
         outputs::{
             address_items, check_locktime, check_threshold, render_locktime, render_no_owner,
             render_threshold, shows_threshold,
         },
-        Address, DisplayableItem, FromBytes, ParserError, ADDRESS_LEN, MAX_ADDRESSES,
+        u64_to_str, Address, DisplayableItem, FromBytes, ParserError, ADDRESS_LEN, MAX_ADDRESSES,
         U64_FORMATTED_SIZE,
     },
 };
 
-const AVAX_TO_LEN: usize = 9; //b" AVAX to "
+// The output does not know its asset, so its own amount screen cannot call
+// it AVAX: every review that knows the asset writes that screen itself
+// (TransferableOutput::render_item_with_hrp, the CreateAsset supply, the
+// SECPMint operation). This is the asset-neutral fallback.
+const UNITS_TO_LEN: usize = 10; //b" units to "
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
@@ -150,7 +153,7 @@ impl SECPTransferOutput<'_> {
     ) -> Result<u8, ViewError> {
         use bolos::{pic_str, PIC};
 
-        let mut buffer = [0; U64_FORMATTED_SIZE + 2 + AVAX_TO_LEN];
+        let mut buffer = [0; U64_FORMATTED_SIZE + 2 + UNITS_TO_LEN];
         // amount first, then the addresses, the threshold and the locktime
         let addr_item_n = 1u8;
         let threshold_item_n = addr_item_n + address_items(self.addresses.len());
@@ -162,16 +165,15 @@ impl SECPTransferOutput<'_> {
                 let title_content = pic_str!(b"Amount");
                 title[..title_content.len()].copy_from_slice(title_content);
 
-                let avax_to = pic_str!(b" AVAX to ");
+                let units_to = pic_str!(b" units to ");
 
-                // write the amount
-                let len = nano_avax_to_fp_str(self.amount, &mut buffer[..])
+                // write the raw amount: the denomination is the asset's
+                let len = u64_to_str(self.amount, &mut buffer[..])
                     .map_err(|_| ViewError::Unknown)?
                     .len();
 
-                // write avax
-                buffer[len..(len + avax_to.len())].copy_from_slice(avax_to);
-                handle_ui_message(&buffer[..(len + avax_to.len())], message, page)
+                buffer[len..(len + units_to.len())].copy_from_slice(units_to);
+                handle_ui_message(&buffer[..(len + units_to.len())], message, page)
             }
 
             // Threshold 0 with no address: anyone can spend the output with no
@@ -231,6 +233,14 @@ mod tests {
         assert_eq!(output.locktime, 0);
         assert_eq!(output.threshold, 1);
         assert_eq!(output.addresses.len(), 1);
+
+        // The output does not know its asset: its own amount screen must not
+        // call it AVAX.
+        let mut title = [0u8; 18];
+        let mut message = [0u8; 64];
+        output.render_item(0, &mut title, &mut message, 0).unwrap();
+        let end = message.iter().position(|&b| b == 0).unwrap();
+        assert_eq!(&message[..end], b"98000000 units to ");
     }
 
     #[test]
@@ -268,7 +278,7 @@ mod tests {
         assert_eq!(
             render_all(&anyone),
             [
-                "Amount: 1 AVAX to ",
+                "Amount: 1000000000 units to ",
                 "Address: Anyone can spend",
                 "Locked until: 2100-01-01 00:00:00 UTC",
             ]

@@ -27,7 +27,7 @@ use crate::parser::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
 pub struct Transfer<'b> {
-    header: Header<'b>,
+    pub header: Header<'b>,
     pub base: BaseTxFields<'b, AvmOutput<'b>>,
 }
 

@@ -5,6 +5,7 @@ input_file: src/parser/testvectors/x_create_asset_mint.json
 ---
 [
     "CreateAsset": "Transaction",
+    "Network": "Fuji",
     "Asset Name": "Volatility Index",
     "Asset symbol": "VIX",
     "Denomination": "2",

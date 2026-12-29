@@ -1,12 +1,16 @@
 use crate::checked_add;
-use crate::parser::{nano_avax_to_fp_str, WarpMessage, ADDRESS_LEN};
-use crate::utils::hex_encode;
+use crate::parser::{
+    chain_id::ChainId, nano_avax_to_fp_str, timestamp_to_date, timestamp_to_str_date,
+    AddressedCallPayload, WarpMessage,
+};
 use crate::{
     handlers::handle_ui_message,
     parser::{
-        proof_of_possession::BLS_SIGNATURE_LEN, BaseTxFields, DisplayableItem, FromBytes, Header,
-        ParserError, PvmOutput, PVM_REGISTER_L1_VALIDATOR, U64_FORMATTED_SIZE,
+        proof_of_possession::{render_bls_signer, BLS_SIGNATURE_LEN},
+        BaseTxFields, DisplayableItem, FromBytes, Header, ParserError, PvmOutput,
+        PVM_REGISTER_L1_VALIDATOR, U64_FORMATTED_SIZE,
     },
+    utils::hex_encode,
 };
 use core::{mem::MaybeUninit, ptr::addr_of_mut};
 use nom::{
@@ -15,7 +19,13 @@ use nom::{
 };
 use zemu_sys::ViewError;
 
-pub const FIXED_FIELDS_LEN: u8 = 5;
+// tx_info, node_id, weight, balance, subnet_id, signer, expiry, source
+// chain, source address and fee.
+pub const FIXED_FIELDS_LEN: u8 = 10;
+
+/// Longest Warp source address shown: the validator manager is a contract,
+/// whose address is 20 bytes on EVM chains.
+pub const MAX_SOURCE_ADDRESS_LEN: usize = 32;
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 #[cfg_attr(test, derive(Debug))]
@@ -77,6 +87,25 @@ impl<'b> FromBytes<'b> for RegisterL1ValidatorTx<'b> {
         if !leftover.is_empty() {
             return Err(nom::Err::Error(ParserError::InvalidLength));
         }
+        let warp = unsafe { warp_message.assume_init_ref() };
+
+        // avalanchego only accepts a Warp message for the network it runs
+        // on; one for another network would be shown as if it were this one.
+        if warp.network_id != unsafe { tx_header.assume_init_ref() }.network_id {
+            return Err(nom::Err::Error(ParserError::InvalidNetworkId));
+        }
+
+        // The review shows the source address and the expiry: refuse what
+        // the screens cannot represent instead of failing to render later.
+        if warp.payload.source_address.len() > MAX_SOURCE_ADDRESS_LEN {
+            return Err(nom::Err::Error(ParserError::InvalidLength));
+        }
+        match warp.payload.payload {
+            AddressedCallPayload::RegisterL1Validator(ref msg) => {
+                timestamp_to_date(msg.expiry).map_err(|_| ParserError::InvalidTimestamp)?;
+            }
+            _ => return Err(nom::Err::Error(ParserError::InvalidTypeId)),
+        }
 
         unsafe {
             addr_of_mut!((*out).warp_message_size).write(warp_message_size);
@@ -91,6 +120,14 @@ impl<'b> FromBytes<'b> for RegisterL1ValidatorTx<'b> {
 }
 
 impl<'b> RegisterL1ValidatorTx<'b> {
+    /// The item index of the Fee screen in render_item: right after the
+    /// base outputs, which start at item 9. Transaction replaces that
+    /// screen where the network's AVAX asset id is not known.
+    pub fn fee_item(&self) -> Result<u8, ViewError> {
+        9u8.checked_add(self.base_tx.base_outputs_num_items()?)
+            .ok_or(ViewError::Unknown)
+    }
+
     pub fn disable_output_if(&mut self, address: &[u8]) {
         self.base_tx.disable_output_if(address);
     }
@@ -115,20 +152,20 @@ impl<'b> RegisterL1ValidatorTx<'b> {
 
 impl DisplayableItem for RegisterL1ValidatorTx<'_> {
     fn num_items(&self) -> Result<u8, ViewError> {
-        // tx_info, node_id, weight, balance, base outputs, fee,
+        // tx_info, node_id, weight, balance, subnet_id, signer, expiry,
+        // source chain, source address, base outputs, fee,
         // remaining_balance_owner, disable_owner.
         // The base outputs were previously left out of the count entirely, so
         // where the transaction's change went was never on screen.
         if let crate::parser::AddressedCallPayload::RegisterL1Validator(ref msg) =
             self.warp_message.payload.payload
         {
-            let n_addresses =
-                msg.remaining_balance_owner.addresses.len() + msg.disable_owner.addresses.len();
             checked_add!(
                 ViewError::Unknown,
                 FIXED_FIELDS_LEN,
                 self.base_tx.base_outputs_num_items()?,
-                n_addresses as u8
+                msg.remaining_balance_owner.num_items()?,
+                msg.disable_owner.num_items()?
             )
         } else {
             Err(ViewError::NoData)
@@ -151,20 +188,19 @@ impl DisplayableItem for RegisterL1ValidatorTx<'_> {
         if let crate::parser::AddressedCallPayload::RegisterL1Validator(ref msg) =
             self.warp_message.payload.payload
         {
-            let n_remain_addresses = msg.remaining_balance_owner.addresses.len();
-            let n_disable_addresses = msg.disable_owner.addresses.len();
-            let prefix = pic_str!(b"0x"!);
+            let n_remain_items = msg.remaining_balance_owner.num_items()? as usize;
+            let n_disable_items = msg.disable_owner.num_items()? as usize;
 
-            // The base outputs sit between the balance and the fee, so the
-            // owner addresses no longer start at a fixed index.
-            const START_OUTPUTS: u8 = 4;
+            // The base outputs sit between the Warp source address and the
+            // fee, so the owner addresses no longer start at a fixed index.
+            const START_OUTPUTS: u8 = 9;
             let output_items = self.base_tx.base_outputs_num_items()?;
             let end_outputs = START_OUTPUTS
                 .checked_add(output_items)
                 .ok_or(ViewError::Unknown)?;
             let start_remain = end_outputs as usize + 1;
-            let start_disable = start_remain + n_remain_addresses;
-            let end_disable = start_disable + n_disable_addresses;
+            let start_disable = start_remain + n_remain_items;
+            let end_disable = start_disable + n_disable_items;
 
             match item_n {
                 0 => {
@@ -190,6 +226,39 @@ impl DisplayableItem for RegisterL1ValidatorTx<'_> {
 
                     handle_ui_message(balance_buff, message, page)
                 }
+                // What the Warp message registers, and who sent it. Two
+                // registrations that differ only in these used to review
+                // identically.
+                4 => msg.subnet_id.render_item(0, title, message, page),
+                5 => render_bls_signer(msg.bls_pubkey, title, message, page),
+                6 => {
+                    let label = pic_str!(b"Expiry");
+                    title[..label.len()].copy_from_slice(label);
+                    let time = timestamp_to_str_date(msg.expiry).map_err(|_| ViewError::Unknown)?;
+                    handle_ui_message(time.as_slice(), message, page)
+                }
+                7 => ChainId::new(self.warp_message.source_chain_id).render_with_label(
+                    pic_str!(b"Source chain"),
+                    title,
+                    message,
+                    page,
+                ),
+                8 => {
+                    let label = pic_str!(b"Source address");
+                    title[..label.len()].copy_from_slice(label);
+
+                    let prefix = pic_str!(b"0x"!);
+                    let mut out = [0; MAX_SOURCE_ADDRESS_LEN * 2 + 2];
+                    let mut sz = prefix.len();
+                    out[..prefix.len()].copy_from_slice(&prefix[..]);
+                    sz += hex_encode(
+                        self.warp_message.payload.source_address,
+                        &mut out[prefix.len()..],
+                    )
+                    .map_err(|_| ViewError::Unknown)?;
+
+                    handle_ui_message(&out[..sz], message, page)
+                }
                 // render base outputs
                 x if (START_OUTPUTS..end_outputs).contains(&x) => {
                     let hrp = self.tx_header.hrp().map_err(|_| ViewError::Unknown)?;
@@ -211,37 +280,31 @@ impl DisplayableItem for RegisterL1ValidatorTx<'_> {
 
                     handle_ui_message(fee_buff, message, page)
                 }
+                // The owners are P-Chain addresses; they used to be shown as
+                // raw hex key hashes, which no wallet displays or accepts.
                 x if (start_remain..start_disable).contains(&(x as usize)) => {
-                    let label = pic_str!(b"Rem Addr");
-                    title[..label.len()].copy_from_slice(label);
-
-                    let mut out = [0; ADDRESS_LEN * 2 + 2];
-                    let mut sz = prefix.len();
-                    out[..prefix.len()].copy_from_slice(&prefix[..]);
-
-                    sz += hex_encode(
-                        msg.remaining_balance_owner.addresses[x as usize - start_remain],
-                        &mut out[prefix.len()..],
+                    let hrp = self.tx_header.hrp().map_err(|_| ViewError::Unknown)?;
+                    msg.remaining_balance_owner.render_item_with_label(
+                        hrp,
+                        pic_str!(b"Rem Addr"),
+                        pic_str!(b"Anyone (no owner)"),
+                        (x as usize - start_remain) as u8,
+                        title,
+                        message,
+                        page,
                     )
-                    .map_err(|_| ViewError::Unknown)?;
-
-                    handle_ui_message(&out[..sz], message, page)
                 }
                 x if (start_disable..end_disable).contains(&(x as usize)) => {
-                    let label = pic_str!(b"Disabler");
-                    title[..label.len()].copy_from_slice(label);
-
-                    let mut out = [0; ADDRESS_LEN * 2 + 2];
-                    let mut sz = prefix.len();
-                    out[..prefix.len()].copy_from_slice(&prefix[..]);
-
-                    sz += hex_encode(
-                        msg.disable_owner.addresses[x as usize - start_disable],
-                        &mut out[prefix.len()..],
+                    let hrp = self.tx_header.hrp().map_err(|_| ViewError::Unknown)?;
+                    msg.disable_owner.render_item_with_label(
+                        hrp,
+                        pic_str!(b"Disabler"),
+                        pic_str!(b"Anyone"),
+                        (x as usize - start_disable) as u8,
+                        title,
+                        message,
+                        page,
                     )
-                    .map_err(|_| ViewError::Unknown)?;
-
-                    handle_ui_message(&out[..sz], message, page)
                 }
                 _ => Err(ViewError::NoData),
             }
@@ -310,6 +373,50 @@ mod tests {
         insta::assert_debug_snapshot!(reduced);
     }
 
+    /// The owners are who gets the validator's remaining balance back and
+    /// who may disable it. They have to be shown as the P-Chain addresses
+    /// wallets use, not as raw key hashes.
+    #[test]
+    fn register_l1_validator_shows_owners_as_addresses() {
+        use crate::parser::{Address, FromBytes, MAX_ADDRESS_ENCODED_LEN};
+
+        let (_, tx) = RegisterL1ValidatorTx::from_bytes(REGISTER_L1_VALIDATOR_DATA).unwrap();
+        let crate::parser::AddressedCallPayload::RegisterL1Validator(ref msg) =
+            tx.warp_message.payload.payload
+        else {
+            panic!("Expected RegisterL1Validator payload");
+        };
+        let hrp = tx.tx_header.hrp().unwrap();
+
+        let mut shown = Vec::new();
+        for i in 0..tx.num_items().unwrap() {
+            let mut page = Page::<18, 1024>::default();
+            tx.render_item(i, &mut page.title, &mut page.message, 0)
+                .unwrap();
+            shown.push(format!("{:?}", ReducedPage::from(&page)));
+        }
+
+        for (label, owner) in [
+            ("Rem Addr", &msg.remaining_balance_owner),
+            ("Disabler", &msg.disable_owner),
+        ] {
+            assert!(!owner.addresses.is_empty());
+            for raw in owner.addresses {
+                let (_, address) = Address::from_bytes(&raw[..]).unwrap();
+                let mut encoded = [0; MAX_ADDRESS_ENCODED_LEN];
+                let len = address.encode_into(hrp, &mut encoded[..]).unwrap();
+                let encoded = core::str::from_utf8(&encoded[..len]).unwrap();
+                let expected = format!("{:?}: {:?}", label, encoded);
+                assert!(
+                    shown.contains(&expected),
+                    "{} not in {:#?}",
+                    expected,
+                    shown
+                );
+            }
+        }
+    }
+
     /// The declared warp size is the only thing bounding that region, so a host
     /// must not be able to append bytes and increment the size so the two agree
     /// again: those bytes are covered by the signing hash and reach no screen.
@@ -354,6 +461,102 @@ mod tests {
         let mut tampered = Vec::from(data);
         tampered[off..off + 4].copy_from_slice(&(declared + 1).to_be_bytes());
 
+        assert!(RegisterL1ValidatorTx::from_bytes(&tampered).is_err());
+    }
+
+    fn screens(data: &[u8]) -> Vec<String> {
+        let (_, tx) = RegisterL1ValidatorTx::from_bytes(data).unwrap();
+        (0..tx.num_items().unwrap())
+            .map(|i| {
+                let mut page = Page::<18, 1024>::default();
+                tx.render_item(i, &mut page.title, &mut page.message, 0)
+                    .unwrap();
+                format!("{:?}", ReducedPage::from(&page))
+            })
+            .collect()
+    }
+
+    // Offset of `field` inside `data`, for fields borrowed from it.
+    fn offset_of(data: &[u8], field: &[u8]) -> usize {
+        field.as_ptr() as usize - data.as_ptr() as usize
+    }
+
+    /// The subnet, BLS key, expiry and Warp source chain and address are what
+    /// the registration is for and who asked for it. Changing any of them
+    /// used to leave the review unchanged.
+    #[test]
+    fn register_l1_validator_shows_what_the_warp_message_registers() {
+        let data = REGISTER_L1_VALIDATOR_DATA;
+        let (_, tx) = RegisterL1ValidatorTx::from_bytes(data).unwrap();
+        let AddressedCallPayload::RegisterL1Validator(ref msg) = tx.warp_message.payload.payload
+        else {
+            panic!("Expected RegisterL1Validator payload");
+        };
+
+        let subnet_at = offset_of(data, &msg.node_id.node_id[..]) - 4 - 32;
+        let fields = [
+            ("SubnetID", subnet_at),
+            ("Signer", offset_of(data, &msg.bls_pubkey[..])),
+            ("Expiry", offset_of(data, &msg.bls_pubkey[..]) + 48 + 7),
+            ("Source chain", offset_of(data, &tx.warp_message.source_chain_id[..])),
+            (
+                "Source address",
+                offset_of(data, tx.warp_message.payload.source_address),
+            ),
+        ];
+
+        let baseline = screens(data);
+        for (label, at) in fields {
+            assert!(
+                baseline.iter().any(|s| s.contains(&format!("\"{label}\""))),
+                "no {label} screen"
+            );
+            let mut tampered = Vec::from(data);
+            tampered[at] ^= 0x01;
+            let changed = screens(&tampered);
+            assert_eq!(changed.len(), baseline.len());
+            let diff: Vec<_> = baseline
+                .iter()
+                .zip(&changed)
+                .filter(|(a, b)| a != b)
+                .map(|(a, _)| a.clone())
+                .collect();
+            assert_eq!(diff.len(), 1, "{label}: {diff:?}");
+            assert!(diff[0].contains(&format!("\"{label}\"")), "{label}: {diff:?}");
+        }
+    }
+
+    /// avalanchego only accepts a Warp message for its own network.
+    #[test]
+    fn register_l1_validator_rejects_a_warp_message_for_another_network() {
+        let data = REGISTER_L1_VALIDATOR_DATA;
+        let (_, tx) = RegisterL1ValidatorTx::from_bytes(data).unwrap();
+        let at = offset_of(data, &tx.warp_message.source_chain_id[..]) - 4;
+        assert_eq!(
+            u32::from_be_bytes(data[at..at + 4].try_into().unwrap()),
+            tx.tx_header.network_id
+        );
+
+        let mut tampered = Vec::from(data);
+        let other = if tx.tx_header.network_id == 1 { 5u32 } else { 1 };
+        tampered[at..at + 4].copy_from_slice(&other.to_be_bytes());
+        assert!(RegisterL1ValidatorTx::from_bytes(&tampered).is_err());
+    }
+
+    /// The expiry is shown as a date, so one the formatter cannot represent
+    /// is refused when parsing, not when the screen is drawn.
+    #[test]
+    fn register_l1_validator_rejects_an_unrepresentable_expiry() {
+        let data = REGISTER_L1_VALIDATOR_DATA;
+        let (_, tx) = RegisterL1ValidatorTx::from_bytes(data).unwrap();
+        let AddressedCallPayload::RegisterL1Validator(ref msg) = tx.warp_message.payload.payload
+        else {
+            panic!("Expected RegisterL1Validator payload");
+        };
+        let at = offset_of(data, &msg.bls_pubkey[..]) + 48;
+
+        let mut tampered = Vec::from(data);
+        tampered[at..at + 8].copy_from_slice(&u64::MAX.to_be_bytes());
         assert!(RegisterL1ValidatorTx::from_bytes(&tampered).is_err());
     }
 }

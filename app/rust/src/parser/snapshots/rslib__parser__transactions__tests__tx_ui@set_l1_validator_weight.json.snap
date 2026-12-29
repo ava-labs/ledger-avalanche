@@ -5,7 +5,7 @@ input_file: src/parser/testvectors/set_l1_validator_weight.json
 ---
 [
     "SetL1ValWeight": "Transaction",
-    "Validator": "0x3d0ad12b8ee8928edf248ca91ca55600fb383f07c32bff1d6dec472b25cf59a7",
+    "Validation ID": "TtF4d2QWbk5vzQGTEPrN48x6vwgAoAmKQ9cbp79inpQmcRKES",
     "Nonce": "42",
     "Weight": "2000",
     "Amount": "0.000000001 AVAX to ",

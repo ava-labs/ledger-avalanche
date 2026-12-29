@@ -20,6 +20,7 @@
 
 #include "apdu_codes.h"
 #include "app_main.h"
+#include "app_mode.h"
 #include "coin.h"
 #include "crypto.h"
 #include "cx.h"
@@ -31,11 +32,33 @@ extern uint16_t action_addrResponseLen;
 extern uint16_t action_txResponseLen;
 extern uint16_t G_error_message_offset;
 
+// Address-review replies are staged in a copy taken when the review starts.
+// The reply sent on approval, and the ed25519 address screen, are read from
+// that copy, never from G_io_apdu_buffer: the app keeps handling APDUs while a
+// review is up, and each one is written into that buffer (and may change
+// action_addrResponseLen), so anything left there can be replaced behind the
+// screen the user is verifying. The copy has its own buffer and length, written
+// only when an address review starts, so no other request can reach it.
+//
+// Largest reply: AVAX secp256k1, 1 + 65 (public key) + 20 (key hash) + 114
+// (AddrUI::MAX_ADDR_SIZE: chain ID in CB58, '-', bech32 address) = 200. ETH
+// with chain code (139), xpub (98), ed25519 (70) and wallet id (6) are smaller.
+#define ACTION_ADDR_REPLY_MAX 200
+extern uint8_t action_addr_staged_reply[ACTION_ADDR_REPLY_MAX];
+extern uint16_t action_addr_staged_len;
+
+// Every terminal callback below ends its review here. It drops zxlib's
+// blindsign_required flag, which nothing else resets: once set by a blind
+// review (or by enabling the setting), every later review showed the
+// blind-signing warning, clear-signed ones included. Flows that are blind set
+// it again while parsing, through app_mode_blindsign().
+__Z_INLINE void review_finish(void) { app_mode_skip_blindsign_ui(); }
+
 __Z_INLINE void clean_up_hash_globals() { _clean_up_hash(); }
 
 __Z_INLINE void clean_up_eth_globals() { _clean_up_eth(); }
 
-__Z_INLINE void app_sign_hash(uint8_t curve_type) {
+__Z_INLINE void app_sign_hash(uint8_t curve_type, uint32_t rx) {
     zemu_log("app_sign_hash\n");
 
     // The signature is written over G_io_apdu_buffer, so read P1 first.
@@ -62,9 +85,22 @@ __Z_INLINE void app_sign_hash(uint8_t curve_type) {
         return;
     }
 
+    // The path suffix is read from the APDU buffer, which still holds the
+    // bytes of earlier APDUs past what this one carried. Only read what was
+    // received: the APDU must hold its path length byte, Lc must match the
+    // bytes received, and the path must fill them exactly.
+    if (rx < OFFSET_DATA + 1 || (rx - OFFSET_DATA) != G_io_apdu_buffer[OFFSET_DATA_LEN] ||
+        (rx - OFFSET_DATA) != 1 + (uint32_t)G_io_apdu_buffer[OFFSET_DATA] * sizeof(uint32_t)) {
+        zemu_log("Wrong path suffix length\n");
+        clean_up_hash_globals();
+        set_code(G_io_apdu_buffer, 0, APDU_CODE_WRONG_LENGTH);
+        io_exchange(CHANNEL_APDU | IO_RETURN_AFTER_TX, 2);
+        return;
+    }
+
     // Do a partial parsing of the received path suffix
     uint8_t path_len = G_io_apdu_buffer[OFFSET_DATA];
-    uint8_t len_bytes = (path_len * sizeof(uint32_t)) + 1;
+    uint8_t len_bytes = (uint8_t)(rx - OFFSET_DATA);
 
     {
         char data[100];
@@ -133,6 +169,7 @@ __Z_INLINE void app_sign(uint16_t offset) {
 
 __Z_INLINE void app_sign_tx() {
     zemu_log_stack("app_sign_tx");
+    review_finish();
 
     // needs to remove the change_path list
     const uint8_t *data = tx_get_buffer();
@@ -153,6 +190,7 @@ __Z_INLINE void app_sign_tx() {
 
 __Z_INLINE void app_sign_msg() {
     zemu_log_stack("app_sign");
+    review_finish();
 
     // no change paths list at the begining
     app_sign(0);
@@ -161,6 +199,7 @@ __Z_INLINE void app_sign_msg() {
 // no change paths list at the begining
 __Z_INLINE void app_sign_hash_review() {
     zemu_log_stack("app_sign_hash_review");
+    review_finish();
 
     // The hash was stored when the request was parsed, so the review could
     // show it; only the user's approval here makes it signable.
@@ -178,6 +217,8 @@ __Z_INLINE void app_sign_hash_review() {
 }
 
 __Z_INLINE void app_reject() {
+    review_finish();
+
     // Drop any path/hash the sign-hash flow stored while preparing this
     // review. That flow records them when the request is parsed, before the
     // user answers, so releasing them here is what makes a following
@@ -196,17 +237,37 @@ __Z_INLINE void app_reject() {
     io_exchange(CHANNEL_APDU | IO_RETURN_AFTER_TX, 2);
 }
 
+// Stage the reply the fill step left in G_io_apdu_buffer, before its review
+// is shown. Throws when it does not fit, so the review never starts.
+__Z_INLINE void action_stage_addr_reply(volatile uint32_t *tx) {
+    if (action_addrResponseLen > sizeof(action_addr_staged_reply)) {
+        action_addrResponseLen = 0;
+        *tx = 0;
+        THROW(APDU_CODE_OUTPUT_BUFFER_TOO_SMALL);
+    }
+    MEMZERO(action_addr_staged_reply, sizeof(action_addr_staged_reply));
+    MEMCPY(action_addr_staged_reply, G_io_apdu_buffer, action_addrResponseLen);
+    action_addr_staged_len = action_addrResponseLen;
+}
+
+__Z_INLINE void action_reply_staged_addr() {
+    MEMCPY(G_io_apdu_buffer, action_addr_staged_reply, action_addr_staged_len);
+    set_code(G_io_apdu_buffer, action_addr_staged_len, APDU_CODE_OK);
+    io_exchange(CHANNEL_APDU | IO_RETURN_AFTER_TX, action_addr_staged_len + 2);
+}
+
 __Z_INLINE void app_reply_address() {
-    set_code(G_io_apdu_buffer, action_addrResponseLen, APDU_CODE_OK);
-    io_exchange(CHANNEL_APDU | IO_RETURN_AFTER_TX, action_addrResponseLen + 2);
+    review_finish();
+    action_reply_staged_addr();
 }
 
 __Z_INLINE void wallet_reply() {
-    set_code(G_io_apdu_buffer, action_addrResponseLen, APDU_CODE_OK);
-    io_exchange(CHANNEL_APDU | IO_RETURN_AFTER_TX, action_addrResponseLen + 2);
+    review_finish();
+    action_reply_staged_addr();
 }
 
 __Z_INLINE void app_reply_error() {
+    review_finish();
     // Use the stored offset to place the error code after the error message
     set_code(G_io_apdu_buffer, G_error_message_offset, APDU_CODE_DATA_INVALID);
     io_exchange(CHANNEL_APDU | IO_RETURN_AFTER_TX, G_error_message_offset + 2);
@@ -214,6 +275,7 @@ __Z_INLINE void app_reply_error() {
 
 __Z_INLINE void app_sign_eth() {
     zemu_log_stack("app_sign_eth");
+    review_finish();
 
     uint16_t ret = _accept_eth_tx(&action_txResponseLen, G_io_apdu_buffer, IO_APDU_BUFFER_SIZE);
 

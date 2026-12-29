@@ -34,6 +34,9 @@ use crate::{
 pub const VM_ID_LEN: usize = 32;
 pub const FX_ID_LEN: usize = 32;
 
+/// avalanchego's MaxNameLen for a blockchain name.
+pub const MAX_CHAIN_NAME_LEN: usize = 128;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 #[cfg_attr(test, derive(Debug))]
@@ -96,10 +99,15 @@ impl<'b> FromBytes<'b> for CreateChainTx<'b> {
         // The len is define as a u16 for chain_name
         let (rem, chain_name_len) = be_u16(rem)?;
         let (rem, chain_name) = take(chain_name_len as usize)(rem)?;
-        // chain name is a valid utf8 string according
-        // to avalanche's docs
-        // double check for ascii bytes
-        if !chain_name.is_ascii() {
+        // The name is shown as text, ending at the first NUL: is_ascii() let
+        // "Expected\0Different" through, signed in full and shown as
+        // "Expected", and let newlines and other control bytes reach the
+        // screen. Accept printable ASCII only (0x20..=0x7E, the rule signed
+        // messages use), and at most avalanchego's 128 bytes. An empty name
+        // is valid for avalanchego, so it is accepted and shown as "(empty)".
+        if chain_name.len() > MAX_CHAIN_NAME_LEN
+            || !chain_name.iter().all(|b| (0x20..=0x7E).contains(b))
+        {
             return Err(ParserError::InvalidAsciiValue.into());
         }
 
@@ -174,6 +182,12 @@ impl DisplayableItem for CreateChainTx<'_> {
             2 => {
                 let label = pic_str!(b"ChainName");
                 title[..label.len()].copy_from_slice(label);
+                if self.chain_name.is_empty() {
+                    // avalanchego accepts an empty name; say so instead of
+                    // showing a blank screen. "(empty)" itself is not a valid
+                    // avalanchego name (letters, digits and spaces only).
+                    return handle_ui_message(pic_str!(b"(empty)"), message, page);
+                }
                 handle_ui_message(self.chain_name, message, page)
             }
             3 => {
@@ -251,5 +265,81 @@ mod tests {
         let (_, tx) = CreateChainTx::from_bytes(DATA).unwrap();
         assert_eq!(tx.chain_name, b"zondax");
         assert_eq!(tx.fx_id.len(), 1);
+    }
+
+    fn with_chain_name(name: &[u8]) -> std::vec::Vec<u8> {
+        let (_, tx) = CreateChainTx::from_bytes(DATA).unwrap();
+        let at = tx.chain_name.as_ptr() as usize - DATA.as_ptr() as usize;
+        let len = tx.chain_name.len();
+
+        let mut data = DATA[..at - 2].to_vec();
+        data.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        data.extend_from_slice(name);
+        data.extend_from_slice(&DATA[at + len..]);
+        data
+    }
+
+    fn chain_name_screen(tx: &CreateChainTx) -> std::string::String {
+        let mut title = [0u8; 32];
+        let mut message = [0u8; 256];
+        let pages = tx.render_item(2, &mut title, &mut message, 0).unwrap();
+        assert_eq!(pages, 1);
+        let text = |b: &[u8]| {
+            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            std::string::String::from_utf8(b[..end].to_vec()).unwrap()
+        };
+        assert_eq!(text(&title), "ChainName");
+        text(&message)
+    }
+
+    /// avalanchego accepts an empty blockchain name, so the app does too and
+    /// says so on the review instead of showing a blank value.
+    #[test]
+    fn empty_chain_name_is_accepted_and_shown() {
+        let data = with_chain_name(b"");
+        let (_, tx) = CreateChainTx::from_bytes(&data).unwrap();
+        assert!(tx.chain_name.is_empty());
+        assert_eq!(chain_name_screen(&tx), "(empty)");
+
+        let (_, tx) = CreateChainTx::from_bytes(DATA).unwrap();
+        assert_eq!(chain_name_screen(&tx), "zondax");
+    }
+
+    #[test]
+    fn chain_name_length_is_bounded() {
+        let name = [b'a'; MAX_CHAIN_NAME_LEN];
+        let data = with_chain_name(&name);
+        let (_, tx) = CreateChainTx::from_bytes(&data).unwrap();
+        assert_eq!(tx.chain_name, &name[..]);
+
+        let data = with_chain_name(&[b'a'; MAX_CHAIN_NAME_LEN + 1]);
+        assert!(CreateChainTx::from_bytes(&data).is_err());
+    }
+
+    /// A NUL ended the name on screen while the rest was still signed, and
+    /// other control bytes reached the screen as is.
+    #[test]
+    fn chain_name_must_be_printable_ascii() {
+        let (_, tx) = CreateChainTx::from_bytes(DATA).unwrap();
+        let at = tx.chain_name.as_ptr() as usize - DATA.as_ptr() as usize;
+        let len = tx.chain_name.len();
+
+        for bad in [0x00u8, b'\n', b'\r', 0x1b, 0x7f, 0x80] {
+            for pos in [at, at + 2, at + len - 1] {
+                let mut data = DATA.to_vec();
+                data[pos] = bad;
+                assert!(
+                    CreateChainTx::from_bytes(&data).is_err(),
+                    "byte {bad:#04x} at {}",
+                    pos - at
+                );
+            }
+        }
+
+        // printable punctuation is fine
+        let mut data = DATA.to_vec();
+        data[at + 2] = b'~';
+        let (_, tx) = CreateChainTx::from_bytes(&data).unwrap();
+        assert_eq!(tx.chain_name, b"zo~dax");
     }
 }

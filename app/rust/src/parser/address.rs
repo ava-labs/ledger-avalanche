@@ -98,6 +98,31 @@ impl<'b> FromBytes<'b> for Address<'b> {
     }
 }
 
+impl<'b> Address<'b> {
+    /// Parse a Solidity ABI `address` argument: a 32-byte word holding the
+    /// 20-byte address in its low bytes.
+    ///
+    /// The 12 high bytes must be zero. Solidity's decoder reverts on anything
+    /// else, but the signature covers the whole word, so a word with dirty
+    /// padding must not be shown as the address in its low bytes.
+    pub fn from_abi_word_into(
+        input: &'b [u8],
+        out: &mut MaybeUninit<Self>,
+    ) -> Result<&'b [u8], nom::Err<ParserError>> {
+        use crate::parser::ETH_ARG_LEN;
+
+        let (rem, word) = take(ETH_ARG_LEN)(input)?;
+        let (padding, address) = word.split_at(ETH_ARG_LEN - ADDRESS_LEN);
+        if padding.iter().any(|b| *b != 0) {
+            return Err(ParserError::InvalidAddress.into());
+        }
+
+        _ = Self::from_bytes_into(address, out)?;
+
+        Ok(rem)
+    }
+}
+
 impl Address<'_> {
     /// Render this address as bech32 under `hrp`, titled "Address".
     ///

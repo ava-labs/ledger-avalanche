@@ -5,6 +5,7 @@ input_file: src/parser/testvectors/transfer.json
 ---
 [
     "Transfer": "Transaction",
+    "Network": "Fuji",
     "Transfer": "1 AVAX to ",
     "Address": "fuji1vdhmjcdchnjdqqu8jm6akvc0anywxmmjtymktq",
     "Transfer": "4.098 AVAX to ",

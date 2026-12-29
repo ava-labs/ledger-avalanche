@@ -5,6 +5,7 @@ input_file: src/parser/testvectors/add_auto_renewed_validator.json
 ---
 [
     "AutoRenewedValid": "Transaction",
+    "Network": "Fuji",
     "Transfer": "1000000000 units of asset t64jLxDRmxo8y48WjbRALPAZuSDZ6qPVaaeDzxHA4oSojhLt to ",
     "Address": "fuji1q5qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqv5jr3s",
     "Validator": "NodeID-Gs2aNxFXi6admjCa8vutk1Jse7BhbC9j",

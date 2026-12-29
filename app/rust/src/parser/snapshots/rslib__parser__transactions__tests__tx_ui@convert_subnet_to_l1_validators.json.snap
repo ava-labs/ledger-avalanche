@@ -5,7 +5,7 @@ input_file: src/parser/testvectors/convert_subnet_to_l1_validators.json
 ---
 [
     "ConvertSubnetToL1": "Transaction",
-    "Chain ID": "0x404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "Chain ID": "VJJj7xEKoxVXh55DUuBxJ8q8R3kCK3Bp9ztP1tFjYPzRxzA2m",
     "Manager": "0x000000000000000000000000000000000000dead",
     "SubnetID": "SkB92YpWm4Q2ijQHH34cqbKkCZWszsiQgHVjtNeFF2HdvDQU",
     "Fee(AVAX)": "0.001",

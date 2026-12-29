@@ -86,12 +86,23 @@ const char *tx_avax_parse() {
     return tx_parse();
 }
 
-const char *tx_avax_parse_hash() {
+parser_error_t tx_avax_parse_hash() {
     MEMZERO(&ctx_parsed_tx.tx_obj, sizeof(parser_tx_t));
-    // This is an avax transaction either P, X or C chain
     ctx_parsed_tx.ins = SignAvaxHash;
 
-    return tx_parse();
+    // The caller needs the code, not only the message: a 44'/60' root with
+    // blind signing off is answered with the blind-signing error screen.
+    parser_error_t err = parser_parse(&ctx_parsed_tx, tx_get_buffer(), tx_get_buffer_length());
+    CHECK_APP_CANARY()
+
+    if (err != parser_ok) {
+        return err;
+    }
+
+    err = parser_validate(&ctx_parsed_tx);
+    CHECK_APP_CANARY()
+
+    return err;
 }
 
 const char *tx_avax_parse_msg() {

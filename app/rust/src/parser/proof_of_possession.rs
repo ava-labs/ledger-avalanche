@@ -41,16 +41,7 @@ impl ProofOfPossession<'_> {
     }
 
     pub fn render_address(&self, message: &mut [u8], page: u8) -> Result<u8, ViewError> {
-        let prefix = pic_str!(b"0x"!);
-        // prefix
-        let mut out = [0; BLS_PUBKEY_LEN * 2 + 2];
-        let mut sz = prefix.len();
-        out[..prefix.len()].copy_from_slice(&prefix[..]);
-
-        sz += hex_encode(self.public_key, &mut out[prefix.len()..])
-            .map_err(|_| ViewError::Unknown)?;
-
-        handle_ui_message(&out[..sz], message, page)
+        render_bls_pubkey(self.public_key, message, page)
     }
 
     /// The "Signer" screen: the validator's BLS public key in hex.
@@ -60,11 +51,38 @@ impl ProofOfPossession<'_> {
         message: &mut [u8],
         page: u8,
     ) -> Result<u8, ViewError> {
-        let label = pic_str!(b"Signer");
-        title[..label.len()].copy_from_slice(label);
-
-        self.render_address(message, page)
+        render_bls_signer(self.public_key, title, message, page)
     }
+}
+
+/// A BLS public key as 0x-prefixed hex.
+pub fn render_bls_pubkey(
+    public_key: &[u8; BLS_PUBKEY_LEN],
+    message: &mut [u8],
+    page: u8,
+) -> Result<u8, ViewError> {
+    let prefix = pic_str!(b"0x"!);
+    // prefix
+    let mut out = [0; BLS_PUBKEY_LEN * 2 + 2];
+    let mut sz = prefix.len();
+    out[..prefix.len()].copy_from_slice(&prefix[..]);
+
+    sz += hex_encode(public_key, &mut out[prefix.len()..]).map_err(|_| ViewError::Unknown)?;
+
+    handle_ui_message(&out[..sz], message, page)
+}
+
+/// The "Signer" screen every validator review uses for a BLS public key.
+pub fn render_bls_signer(
+    public_key: &[u8; BLS_PUBKEY_LEN],
+    title: &mut [u8],
+    message: &mut [u8],
+    page: u8,
+) -> Result<u8, ViewError> {
+    let label = pic_str!(b"Signer");
+    title[..label.len()].copy_from_slice(label);
+
+    render_bls_pubkey(public_key, message, page)
 }
 
 impl<'b> FromBytes<'b> for ProofOfPossession<'b> {
