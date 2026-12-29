@@ -23,3 +23,37 @@ jobs:
       # Build the rust in the new (nightly) builder, not the legacy 1.88.0 image,
       # so `-Cpanic=immediate-abort` is a valid panic strategy.
       use_latest_builder: true
+
+  rust-clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install pinned Rust toolchain
+        working-directory: app/rust
+        run: rustup show
+      - name: Lint app and tests
+        working-directory: app/rust
+        run: cargo clippy --locked --all-targets --features clippy
+      - name: Lint procedural macros
+        working-directory: app/rust
+        run: cargo clippy --locked --all-targets --manifest-path ../../app-derive/Cargo.toml
+
+  c-analysis:
+    runs-on: ubuntu-latest
+    container: ghcr.io/ledgerhq/ledger-app-builder/ledger-app-builder:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Generate compilation database
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y bear clang-tidy libnewlib-arm-none-eabi
+          bear -- make -j BOLOS_SDK="$NANOSP_SDK"
+      # The shared workflow disables clang-tidy on the latest builder.
+      - name: Analyze C sources
+        run: find app/src -name '*.c' -print0 | xargs -0 clang-tidy -p .
