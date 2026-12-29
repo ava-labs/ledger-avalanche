@@ -15,7 +15,6 @@
 ********************************************************************************/
 
 use crate::checked_add;
-use crate::utils::hex_encode;
 use core::{mem::MaybeUninit, ptr::addr_of_mut};
 use nom::bytes::complete::{tag, take};
 
@@ -25,7 +24,7 @@ use crate::{
     handlers::handle_ui_message,
     parser::{
         nano_avax_to_fp_str, BaseTxFields, DisplayableItem, FromBytes, Header, ParserError,
-        PvmOutput, SubnetAuth, PVM_DISABLE_L1_VALIDATOR, U64_FORMATTED_SIZE
+        PvmOutput, SubnetAuth, ValidationId, PVM_DISABLE_L1_VALIDATOR, U64_FORMATTED_SIZE
     },
 };
 
@@ -130,21 +129,7 @@ impl DisplayableItem for DisableL1ValidatorTx<'_> {
                 let content = pic_str!(b"transaction");
                 handle_ui_message(content, message, page)
             }
-            1 => {
-                let prefix = pic_str!(b"0x"!);
-                let label = pic_str!(b"Validator");
-                title[..label.len()].copy_from_slice(label);
-
-                // prefix
-                let mut out = [0; VALIDATION_ID_LEN * 2 + 2];
-                let mut sz = prefix.len();
-                out[..prefix.len()].copy_from_slice(&prefix[..]);
-
-                sz += hex_encode(self.validation_id, &mut out[prefix.len()..])
-                    .map_err(|_| ViewError::Unknown)?;
-
-                handle_ui_message(&out[..sz], message, page)
-            }
+            1 => ValidationId::new(self.validation_id).render_item(0, title, message, page),
             // render base outputs
             x if (START_OUTPUTS..end_outputs).contains(&x) => {
                 let hrp = self.tx_header.hrp().map_err(|_| ViewError::Unknown)?;

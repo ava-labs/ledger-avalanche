@@ -258,7 +258,9 @@ impl BaseLegacy<'_> {
         let value_items = self.token_value_items();
 
         match item_n {
-            x if (0..erc_num_items).contains(&x) => erc20.render_item(item_n, title, message, page),
+            x if (0..erc_num_items).contains(&x) => {
+                erc20.render_item_on_chain(self.chain_id, item_n, title, message, page)
+            }
             x if x < erc_num_items + value_items => self.render_token_value(title, message, page),
             x if x == erc_num_items + value_items => {
                 let label = pic_str!(b"Contract");

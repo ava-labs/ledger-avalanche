@@ -18,6 +18,7 @@
 #include <app_mode.h>
 #include <os.h>
 #include <os_io_seproxyhal.h>
+#include <stdio.h>
 #include <string.h>
 #include <ux.h>
 
@@ -39,36 +40,21 @@
 #include "handler.h"
 #endif
 
+// Same list the app Makefile refuses, checked again here so DEFINES added
+// after that check or passed through CFLAGS cannot slip past it: these disable
+// app-ethereum's signature checks or trust its test keys, letting the host
+// choose what the device shows.
+#if defined(HAVE_BYPASS_SIGNATURES) || defined(HAVE_ALLOW_DATA) || defined(HAVE_CAL_TEST_KEY) ||                      \
+    defined(HAVE_CAL_STAGING_KEY) || defined(HAVE_NFT_TEST_KEY) || defined(HAVE_NFT_STAGING_KEY) ||                   \
+    defined(HAVE_SET_PLUGIN_TEST_KEY) || defined(HAVE_DOMAIN_NAME_TEST_KEY) || defined(HAVE_TRUSTED_NAME_TEST_KEY) || \
+    defined(HAVE_CHALLENGE_NO_CHECK) || defined(HAVE_EIP7702_WHITELIST_TEST)
+#error "Signature bypass or test keys enabled: never build the app with them"
+#endif
+
 static bool tx_initialized = false;
 
 // Global variable to store error message offset for custom error display
 uint16_t G_error_message_offset = 0;
-
-bool is_eth_path(uint32_t rx, uint32_t offset) {
-    uint32_t path_len = *(G_io_apdu_buffer + offset);
-
-    if (path_len > MAX_BIP32_PATH || path_len < 1) {
-        THROW(APDU_CODE_WRONG_LENGTH);
-    }
-
-    if ((rx - offset - 1) < sizeof(uint32_t) * path_len) {
-        THROW(APDU_CODE_WRONG_LENGTH);
-    }
-
-    // first byte at OFFSET_DATA is the path len, so we skip this
-    uint8_t *path_data = G_io_apdu_buffer + offset + 1;
-    uint32_t ethPath[HDPATH_LEN_DEFAULT] = {0};
-
-    // hw-app-eth serializes path as BE numbers
-    for (uint8_t i = 0; i < path_len; i++) {
-        ethPath[i] = U4BE(path_data, 0);
-        path_data += sizeof(uint32_t);
-    }
-
-    const bool mainnet = ethPath[0] == HDPATH_ETH_0_DEFAULT && ethPath[1] == HDPATH_ETH_1_DEFAULT;
-
-    return mainnet;
-}
 
 void extractHDPath(uint32_t rx, uint32_t offset) {
     tx_initialized = false;
@@ -187,8 +173,10 @@ __Z_INLINE void handleGetAddr(volatile uint32_t *flags, volatile uint32_t *tx, u
     }
 
     if (requireConfirmation) {
+        action_stage_addr_reply(tx);
         switch (curve_type) {
             case CURVE_ED25519:
+                addr_stage_ed25519_review();
                 view_review_init(addr_getItemEd25519, addr_getNumItemsEd25519, app_reply_address);
                 break;
             case CURVE_SECP256K1:
@@ -217,6 +205,7 @@ __Z_INLINE void handleGetXAddr(volatile uint32_t *flags, volatile uint32_t *tx, 
         THROW(APDU_CODE_DATA_INVALID);
     }
     if (requireConfirmation) {
+        action_stage_addr_reply(tx);
         view_review_init(xaddr_getItem, xaddr_getNumItems, app_reply_address);
         view_review_show(REVIEW_ADDRESS);
         *flags |= IO_ASYNCH_REPLY;
@@ -238,6 +227,7 @@ __Z_INLINE void handleGetWalletId(volatile uint32_t *flags, volatile uint32_t *t
         THROW(APDU_CODE_DATA_INVALID);
     }
     if (requireConfirmation) {
+        action_stage_addr_reply(tx);
         view_review_init(wallet_getItem, wallet_getNumItems, wallet_reply);
         view_review_show(REVIEW_ADDRESS);
         *flags |= IO_ASYNCH_REPLY;
@@ -273,6 +263,27 @@ __Z_INLINE void handleSignAvaxTx(volatile uint32_t *flags, volatile uint32_t *tx
     *flags |= IO_ASYNCH_REPLY;
 }
 
+// Sign-hash review items. zxlib asks for item VIEW_INTRO_DISPLAY_IDX to title
+// the review: on Nano for REVIEW_GROUP_TXN, on NBGL for every review.
+static zxerr_t sign_hash_getItem(uint8_t displayIdx, char *outKey, uint16_t outKeyLen, char *outVal, uint16_t outValLen,
+                                 uint8_t pageIdx, uint8_t *pageCount) {
+    if (displayIdx == VIEW_INTRO_DISPLAY_IDX) {
+        snprintf(outKey, outKeyLen, "Sign hash");
+        // Not snprintf: it zero-fills all outValLen bytes, and zxlib's Nano
+        // REVIEW_GROUP_TXN title passes MAX_CHARS_PER_VALUE1_LINE (4096 on
+        // Nano S+) for its MAX_CHARS_SUBMSG_LINE (2048) intro_submsg_buf. The
+        // fill wiped the review flow being built right after that buffer.
+        if (outValLen < 2) {
+            return zxerr_buffer_too_small;
+        }
+        outVal[0] = ' ';
+        outVal[1] = '\0';
+        *pageCount = 1;
+        return zxerr_ok;
+    }
+    return tx_getItem(displayIdx, outKey, outKeyLen, outVal, outValLen, pageIdx, pageCount);
+}
+
 __Z_INLINE void handleSignAvaxHash(volatile uint32_t *flags, volatile uint32_t *tx, uint32_t rx) {
     zemu_log("handleSignAvaxHash\n");
 
@@ -282,12 +293,22 @@ __Z_INLINE void handleSignAvaxHash(volatile uint32_t *flags, volatile uint32_t *
     uint8_t curve_type = G_io_apdu_buffer[OFFSET_P2];
 
     if (G_io_apdu_buffer[OFFSET_P1] != FIRST_MESSAGE) {
-        app_sign_hash(curve_type);
+        app_sign_hash(curve_type, rx);
     } else {
         // this is the sign_hash transaction
         // we received in one go the root path
         // and 32-bytes hash
         // so append it to our internal buffer and parse it
+        //
+        // A new request ends any earlier session first, so a FIRST_MESSAGE
+        // that fails anywhere below (length, parse) cannot leave the previous
+        // (PATH, HASH) live for the next suffix APDU.
+        clean_up_hash_globals();
+
+        // Start with zxlib's blind-signing warning disarmed: only a request
+        // that needs blind signing arms it again, while parsing.
+        app_mode_skip_blindsign_ui();
+
         tx_initialize();
         tx_reset();
 
@@ -297,19 +318,35 @@ __Z_INLINE void handleSignAvaxHash(volatile uint32_t *flags, volatile uint32_t *
             THROW(APDU_CODE_OUTPUT_BUFFER_TOO_SMALL);
         }
 
-        const char *error_msg = tx_avax_parse_hash();
+        // The device cannot tell what the 32 bytes are the hash of. Under the
+        // 44'/60' root they can be any EVM transaction or message signed with
+        // the user's Ethereum key, so the parser refuses that root unless the
+        // user enabled blind signing (answered here with the blind-signing
+        // error screen, as the EVM flow does), and checking the setting arms
+        // zxlib's blind-signing warning for the review. The 44'/9000' root
+        // needs no setting and opens no warning.
+        const parser_error_t err = tx_avax_parse_hash();
         CHECK_APP_CANARY()
 
-        if (error_msg != NULL) {
+        if (err != parser_ok) {
+            const char *error_msg = tx_err_msg_from_code(err);
             zemu_log(error_msg);
             const int error_msg_length = strnlen(error_msg, sizeof(G_io_apdu_buffer));
-            memcpy(G_io_apdu_buffer, error_msg, error_msg_length);
+            MEMCPY(G_io_apdu_buffer, error_msg, error_msg_length);
             *tx += (error_msg_length);
+            if (err == parser_blind_sign_not_enabled) {
+                // Store the error message offset for app_reply_error
+                G_error_message_offset = error_msg_length;
+                *flags |= IO_ASYNCH_REPLY;
+                view_blindsign_error_show();
+            }
             THROW(APDU_CODE_DATA_INVALID);
         }
 
-        view_review_init(tx_getItem, tx_getNumItems, app_sign_hash_review);
-        view_review_show(REVIEW_TXN);
+        // REVIEW_GROUP_TXN is REVIEW_TXN with a title from item -1, so the
+        // review opens with "Sign hash" instead of a generic transaction title.
+        view_review_init(sign_hash_getItem, tx_getNumItems, app_sign_hash_review);
+        view_review_show(REVIEW_GROUP_TXN);
     }
 
     *flags |= IO_ASYNCH_REPLY;
@@ -366,10 +403,6 @@ __Z_INLINE void handle_getversion(__Z_UNUSED volatile uint32_t *flags, volatile 
     *tx += 12;
     THROW(APDU_CODE_OK);
 }
-
-#if defined(APP_TESTING)
-void handleTest(volatile uint32_t *flags, volatile uint32_t *tx, uint32_t rx) { THROW(APDU_CODE_OK); }
-#endif
 
 // Handles APDU command related to avalanche transactions, message, addresses
 // and keys.
@@ -537,6 +570,7 @@ __Z_INLINE void handleGetAddrEth(volatile uint32_t *flags, volatile uint32_t *tx
     action_addrResponseLen = *tx;
 
     if (requireConfirmation) {
+        action_stage_addr_reply(tx);
         view_review_init(tx_getItem, tx_getNumItems, app_reply_address);
         view_review_show(REVIEW_ADDRESS);
         *flags |= IO_ASYNCH_REPLY;
@@ -686,29 +720,31 @@ void handleApdu(volatile uint32_t *flags, volatile uint32_t *tx, uint32_t rx) {
                 THROW(APDU_CODE_WRONG_LENGTH);
             }
 
+            // G_io_apdu_buffer is reused across APDUs, so bytes past rx belong
+            // to earlier requests and replies. Lc must account for exactly
+            // the bytes received, so that no handler that sizes its payload
+            // from Lc reads that stale tail. Every host frames APDUs this way
+            // (header, Lc, then Lc bytes of data).
+            if (rx - OFFSET_DATA != G_io_apdu_buffer[OFFSET_DATA_LEN]) {
+                THROW(APDU_CODE_WRONG_LENGTH);
+            }
+
             ZEMU_LOGF(50, "CLA: %x\n", G_io_apdu_buffer[OFFSET_CLA]);
 
-            // redicerc this apdu to be dispatched by our avalanche dispatcher,
+            // redirect this apdu to be dispatched by our avalanche dispatcher,
             // otherwise use ethereum dispatcher.
+            //
+            // A dispatcher that returns normally (a review left on screen, a
+            // reply already sent) must fall through to FINALLY/END_TRY, which
+            // restores the previous exception context. Returning out of the
+            // TRY would leave this stack frame's context installed, and the
+            // next THROW would longjmp into a dead frame.
             if (G_io_apdu_buffer[OFFSET_CLA] == AVX_CLA) {
-                return avax_dispatch(flags, tx, rx);
-            }
-            if (G_io_apdu_buffer[OFFSET_CLA] == ETH_CLA) {
-                return eth_dispatch(flags, tx, rx);
-            }
-            THROW(APDU_CODE_CLA_NOT_SUPPORTED);
-
-            // Process non-avax instruction
-            switch (G_io_apdu_buffer[OFFSET_INS]) {
-#if defined(APP_TESTING)
-                case INS_TEST: {
-                    handleTest(flags, tx, rx);
-                    THROW(APDU_CODE_OK);
-                    break;
-                }
-#endif
-                default:
-                    THROW(APDU_CODE_INS_NOT_SUPPORTED);
+                avax_dispatch(flags, tx, rx);
+            } else if (G_io_apdu_buffer[OFFSET_CLA] == ETH_CLA) {
+                eth_dispatch(flags, tx, rx);
+            } else {
+                THROW(APDU_CODE_CLA_NOT_SUPPORTED);
             }
         }
         CATCH(EXCEPTION_IO_RESET) { THROW(EXCEPTION_IO_RESET); }

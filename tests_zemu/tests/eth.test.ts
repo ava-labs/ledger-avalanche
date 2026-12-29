@@ -88,6 +88,10 @@ type TestData = {
   // {43114, 43113, 43112}). On the device the value field will render as
   // "???" and signing requires blind-sign mode to be enabled.
   foreign_chain?: boolean
+  // Set when the transaction is on an AVAX chain but signs bytes the review
+  // cannot show (e.g. the `bytes data` of an ERC-721 safeTransferFrom), so
+  // signing requires blind-sign mode as well.
+  blind_sign?: boolean
   // On Nano X / SP, `compareSnapshotsAndApprove` searches events for the
   // case-insensitive keyword `/APPROVE/i`. ERC-20 `approve` flows render the
   // literal word "approve" as the function-name screen, which collides with
@@ -161,6 +165,18 @@ const SIGN_TEST_DATA: TestData[] = [
       'hex',
     ),
     nft_info: SMOL_JOES_NFT_DESCRIPTOR,
+  },
+  {
+    // EIP-1559 ERC-721 safeTransferFrom(from, to, 513, "hello") on Smol Joes, C-Chain:
+    // the data is shown as its length and keccak-256, and since its content
+    // is not shown, signing requires blind-sign mode
+    name: 'erc721_safe_transfer_from_with_data',
+    op: Buffer.from(
+      '02f8ef82a86a198459682f00850b68b3c16882caf094c70df87e1d98f6a531c8e324c9bcec6fc82b5e8d80b8c4b88d4fde00000000000000000000000077944eed8d4a00c8bd413f77744751a4d04ea34a0000000000000000000000005d4994bccdd28afbbc6388fbcaaec69dd44c045600000000000000000000000000000000000000000000000000000000000002010000000000000000000000000000000000000000000000000000000000000080000000000000000000000000000000000000000000000000000000000000000568656c6c6f000000000000000000000000000000000000000000000000000000c0',
+      'hex',
+    ),
+    nft_info: SMOL_JOES_NFT_DESCRIPTOR,
+    blind_sign: true,
   },
   {
     name: 'erc20_transfer_usdt',
@@ -262,10 +278,11 @@ describe.each(models)('EthereumTx [%s]; sign', function (m) {
       // Foreign-chain txs require blind-sign mode: the device cannot resolve
       // the native ticker symbol so it renders "???" and gates signing on the
       // blind-sign toggle being on. Mirror the large_tx_sign blind-sign setup.
-      await sim.start(data.foreign_chain ? blindSignOptions(m) : defaultOptions(m))
+      const blindSign = !!data.foreign_chain || !!data.blind_sign
+      await sim.start(blindSign ? blindSignOptions(m) : defaultOptions(m))
       const app = new AvalancheApp(sim.getTransport())
 
-      if (data.foreign_chain) {
+      if (blindSign) {
         await sim.toggleBlindSigning()
       }
 
@@ -291,7 +308,7 @@ describe.each(models)('EthereumTx [%s]; sign', function (m) {
         const nav = new ClickNavigation([data.nano_clicks, 0])
         await sim.navigateAndCompareSnapshots('.', testcase, nav.schedule)
       } else {
-        await sim.compareSnapshotsAndApprove('.', testcase, true, 0, 1500, !!data.foreign_chain)
+        await sim.compareSnapshotsAndApprove('.', testcase, true, 0, 1500, blindSign)
       }
 
       const resp = await respReq

@@ -960,6 +960,162 @@ mod tests {
         assert!(!pages.iter().any(|p| p.contains("ERC-721")), "{pages:#?}");
     }
 
+    // V-031: an allow-listed token is labelled only on the chain it is
+    // listed for, C-Chain mainnet, whatever the transaction type (a legacy
+    // transaction carries its chain ID after the data).
+    #[test]
+    #[cfg(feature = "erc20")]
+    #[serial_test::file_serial(path)]
+    fn erc20_token_label_only_on_c_chain_mainnet() {
+        const USDC: [u8; 20] = [
+            0xB9, 0x7E, 0xF9, 0xEF, 0x87, 0x34, 0xC7, 0x19, 0x04, 0xD8, 0x00, 0x2F, 0x8B, 0x6B,
+            0xC6, 0x6D, 0xD9, 0xC4, 0x8A, 0x6E,
+        ];
+
+        // transfer(RECIPIENT, 1 USDC)
+        let mut data = hex::decode("a9059cbb").unwrap();
+        data.extend_from_slice(&[0; 12]);
+        data.extend_from_slice(&RECIPIENT);
+        data.extend_from_slice(&[0; 29]);
+        data.extend_from_slice(&[0x0f, 0x42, 0x40]);
+
+        for flavour in FLAVOURS {
+            let tx = |id: u64| match flavour {
+                "legacy" => legacy_tx(id, &USDC, 0, &data),
+                "eip2930" => eip2930_tx(id, &USDC, 0, &data),
+                _ => eip1559_tx(id, &USDC, 0, &data),
+            };
+
+            let pages = render_all(tx(AVAX_C_CHAIN_MAINNET_ID));
+            assert!(
+                page(&pages, "Amount", "1.000000 USDC"),
+                "{flavour}: {pages:#?}"
+            );
+
+            for id in [AVAX_C_CHAIN_FUJI_ID, AVAX_C_CHAIN_LOCAL_ID, 2] {
+                let pages = render_all(tx(id));
+                assert!(
+                    page(&pages, "Amount", "1000000"),
+                    "{flavour} on {id}: {pages:#?}"
+                );
+                assert!(
+                    !pages.iter().any(|p| p.contains("USDC")),
+                    "{flavour} on {id}: {pages:#?}"
+                );
+                // the contract the raw amount belongs to is shown
+                assert!(
+                    page(
+                        &pages,
+                        "Contract",
+                        "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e"
+                    ),
+                    "{flavour} on {id}: {pages:#?}"
+                );
+            }
+        }
+    }
+
+    fn erc721_call(selector: &str, token_id: u64, tail: &[u8]) -> Vec<u8> {
+        let mut data = hex::decode(selector).unwrap();
+        data.extend_from_slice(&[0; 12]);
+        data.extend_from_slice(&[0xc3; 20]);
+        data.extend_from_slice(&[0; 12]);
+        data.extend_from_slice(&RECIPIENT);
+        data.extend_from_slice(&[0; 24]);
+        data.extend_from_slice(&token_id.to_be_bytes());
+        data.extend_from_slice(tail);
+        data
+    }
+
+    fn page(pages: &[String], title: &str, message: &str) -> bool {
+        pages
+            .iter()
+            .any(|p| *p == std::format!("{title:?}: {message:?}"))
+    }
+
+    // AVAX-31: an ERC-721 transfer shows who the token is taken from, and the
+    // token ID as the number it is.
+    #[test]
+    #[cfg(feature = "erc721")]
+    #[serial_test::file_serial(path)]
+    fn erc721_transfer_shows_from_and_decimal_token_id() {
+        provide_smol_joes_info();
+
+        for selector in ["23b872dd", "42842e0e"] {
+            let data = erc721_call(selector, 1_234_567, &[]);
+            let pages = render_all(eip1559_tx(AVAX_C_CHAIN_MAINNET_ID, &SMOL_JOES, 0, &data));
+
+            assert!(
+                page(&pages, "From", "0xc3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"),
+                "{pages:#?}"
+            );
+            assert!(page(&pages, "TokenID", "1234567"), "{pages:#?}");
+        }
+    }
+
+    // AVAX-31: the data passed to safeTransferFrom(from, to, id, data) is
+    // signed, so it is shown as its length and hash.
+    #[test]
+    #[cfg(feature = "erc721")]
+    #[serial_test::file_serial(path)]
+    fn erc721_safe_transfer_data_is_shown() {
+        provide_smol_joes_info();
+
+        // offset, length, "hello" padded to a word
+        let mut tail = std::vec![0u8; 31];
+        tail.push(0x80);
+        tail.extend_from_slice(&[0; 31]);
+        tail.push(5);
+        tail.extend_from_slice(b"hello");
+        tail.extend_from_slice(&[0; 27]);
+
+        let data = erc721_call("b88d4fde", 1, &tail);
+        let pages = render_all(eip1559_tx(AVAX_C_CHAIN_MAINNET_ID, &SMOL_JOES, 0, &data));
+
+        assert!(page(&pages, "Data Length", "5 bytes"), "{pages:#?}");
+        assert!(
+            page(
+                &pages,
+                "Data Hash",
+                "0x1c8aff950685c2ed4bc3174f3472287b56d9517b9c948127319a09a7a36deac8"
+            ),
+            "{pages:#?}"
+        );
+
+        // empty data adds no screens
+        let mut empty = std::vec![0u8; 31];
+        empty.push(0x80);
+        empty.extend_from_slice(&[0; 32]);
+        let data = erc721_call("b88d4fde", 1, &empty);
+        let pages = render_all(eip1559_tx(AVAX_C_CHAIN_MAINNET_ID, &SMOL_JOES, 0, &data));
+        assert!(pages.iter().any(|p| p.contains("ERC-721")), "{pages:#?}");
+        assert!(!pages.iter().any(|p| p.contains("Data")), "{pages:#?}");
+    }
+
+    // AVAX-31: bytes an ERC-721 view cannot show are not decoded as ERC-721.
+    #[test]
+    #[cfg(feature = "erc721")]
+    #[serial_test::file_serial(path)]
+    fn erc721_safe_transfer_extra_bytes_not_hidden() {
+        provide_smol_joes_info();
+
+        let mut bad_padding = std::vec![0u8; 31];
+        bad_padding.push(0x80);
+        bad_padding.extend_from_slice(&[0; 31]);
+        bad_padding.push(1);
+        bad_padding.extend_from_slice(&[0xaa; 32]);
+
+        for data in [
+            // the 3-argument overload with trailing bytes
+            erc721_call("42842e0e", 1, &[0xaa; 32]),
+            // data whose padding carries bytes
+            erc721_call("b88d4fde", 1, &bad_padding),
+        ] {
+            let pages = render_all(eip1559_tx(AVAX_C_CHAIN_MAINNET_ID, &SMOL_JOES, 0, &data));
+            assert!(!pages.iter().any(|p| p.contains("ERC-721")), "{pages:#?}");
+        }
+    }
+
     /// The ERC-721 calls that show the collection name: transferFrom,
     /// approve(RECIPIENT, 1) and setApprovalForAll(RECIPIENT, true)
     #[cfg(feature = "erc721")]

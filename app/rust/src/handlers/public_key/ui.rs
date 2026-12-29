@@ -221,6 +221,13 @@ impl AddrUI {
         }
     }
 
+    /// The path the key is derived from
+    pub fn path(&self) -> Result<&BIP32Path<MAX_BIP32_PATH_DEPTH>, Error> {
+        unsafe { crate::lock_mut!(PATH).acquire(super::GetPublicKey) }?
+            .as_ref()
+            .ok_or(Error::ExecutionError)
+    }
+
     /// Compute the public key from the path
     pub fn pkey(
         &self,
@@ -228,9 +235,7 @@ impl AddrUI {
     ) -> Result<crypto::PublicKey, Error> {
         let mut out = MaybeUninit::uninit();
 
-        let path = unsafe { crate::lock_mut!(PATH).acquire(super::GetPublicKey) }?
-            .as_ref()
-            .ok_or(Error::ExecutionError)?;
+        let path = self.path()?;
 
         AddrUIInitializer::key_initializer(path)(&mut out, chain_code)
             .map_err(|_| Error::ExecutionError)?;

@@ -42,6 +42,23 @@
 // instead of relying on that ordering.
 static uint8_t addr_ui_obj[ADDR_UI_MAX_SIZE] = {0};
 
+// The path the ed25519 review shows, copied when the review starts. hdPath is
+// rewritten by any later request that carries a path (an AVAX sign request, or
+// a failed ed25519 address request, which can leave hdPath_len out of range),
+// while the address itself is staged with the reply (common/actions.h).
+static uint32_t ed25519_review_path[HDPATH_LEN_DEFAULT] = {0};
+static uint8_t ed25519_review_path_len = 0;
+
+void addr_stage_ed25519_review(void) {
+    MEMZERO(ed25519_review_path, sizeof(ed25519_review_path));
+    ed25519_review_path_len = 0;
+    if (hdPath_len > HDPATH_LEN_DEFAULT) {
+        return;
+    }
+    MEMCPY(ed25519_review_path, hdPath, sizeof(uint32_t) * hdPath_len);
+    ed25519_review_path_len = (uint8_t)hdPath_len;
+}
+
 zxerr_t app_fill_ed25519_address(uint8_t *buffer, uint16_t buffer_len, uint16_t *addr_len) {
     return crypto_fill_ed25519_address(buffer, buffer_len, addr_len);
 }
@@ -98,8 +115,13 @@ zxerr_t addr_getItemEd25519(uint8_t displayIdx, char *outKey, uint16_t outKeyLen
         case 0:
             snprintf(outKey, outKeyLen, "Address");
 
+            // Read the copy staged when the review started: G_io_apdu_buffer
+            // is overwritten by any APDU the host sends while this is shown.
+            if (action_addr_staged_len < 1 + PK_LEN_ED25519 + ADDRESS_BUFFER_LEN + ADDRESS_CHECKSUM_LEN) {
+                return zxerr_no_data;
+            }
             char buf[PATH_MAX_SIZE_ED25519] = {0};
-            array_to_hexstr(buf, sizeof(buf), G_io_apdu_buffer + 1 + PK_LEN_ED25519,
+            array_to_hexstr(buf, sizeof(buf), action_addr_staged_reply + 1 + PK_LEN_ED25519,
                             ADDRESS_BUFFER_LEN + ADDRESS_CHECKSUM_LEN);
             pageString(outVal, outValLen, buf, pageIdx, pageCount);
             return zxerr_ok;
@@ -110,7 +132,7 @@ zxerr_t addr_getItemEd25519(uint8_t displayIdx, char *outKey, uint16_t outKeyLen
 
             snprintf(outKey, outKeyLen, "Your Path");
             char buffer[PATH_MAX_SIZE] = {0};
-            bip32_to_str(buffer, sizeof(buffer), hdPath, hdPath_len);
+            bip32_to_str(buffer, sizeof(buffer), ed25519_review_path, ed25519_review_path_len);
             pageString(outVal, outValLen, buffer, pageIdx, pageCount);
             return zxerr_ok;
         }

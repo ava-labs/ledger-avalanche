@@ -1,0 +1,17 @@
+---
+source: src/parser/transactions.rs
+expression: reduced
+input_file: src/parser/testvectors/custom_p_base_two_assets.json
+---
+[
+    "P-Chain": "BaseTx",
+    "Network": "Custom",
+    "Amount": "10000000000 units of asset U8iRqJoiJm8xZHAacmvYyZVwqQx6uDNtQeP3CQ6fcgQk3JqnK to ",
+    "Address": "custom1vd3kxcmrvd3kxcmrvd3kxcmrvd3kxcmrgwq0vz",
+    "Amount": "89999000000 units of asset U8iRqJoiJm8xZHAacmvYyZVwqQx6uDNtQeP3CQ6fcgQk3JqnK to ",
+    "Address": "custom1qurswpc8qurswpc8qurswpc8qurswpc84tcf7f",
+    "Amount": "5 units of asset hgEUNSv636ed3cEHTBSscHtTj11sDdX7YxhpG5RtvbGqmUKmP to ",
+    "Address": "custom1vd3kxcmrvd3kxcmrvd3kxcmrvd3kxcmrgwq0vz",
+    "Burned": "1000000 units of asset U8iRqJoiJm8xZHAacmvYyZVwqQx6uDNtQeP3CQ6fcgQk3JqnK",
+    "Burned": "2 units of asset hgEUNSv636ed3cEHTBSscHtTj11sDdX7YxhpG5RtvbGqmUKmP",
+]

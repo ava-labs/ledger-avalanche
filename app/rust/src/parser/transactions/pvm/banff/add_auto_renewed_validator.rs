@@ -209,6 +209,16 @@ impl DisplayableItem for AddAutoRenewedValidatorTx<'_> {
 }
 
 impl<'b> AddAutoRenewedValidatorTx<'b> {
+    /// The item index of the "Total stake" screen in render_item: after
+    /// the header, the base outputs, the node id and the signer.
+    /// Transaction replaces that screen where the network's AVAX asset id
+    /// is not known.
+    pub fn total_stake_item(&self) -> Result<u8, ViewError> {
+        let base = self.base_tx.base_outputs_num_items()?;
+        let signer = self.signer.num_items()?;
+        checked_add!(ViewError::Unknown, 2u8, base, signer)
+    }
+
     pub fn disable_output_if(&mut self, address: &[u8]) {
         // for this stake transaction, transfer information
         // is not important so even if there is only one

@@ -18,8 +18,8 @@ use crate::sys::ViewError;
 use core::{mem::MaybeUninit, ptr::addr_of_mut};
 use nom::bytes::complete::take;
 
-use crate::parser::{DisplayableItem, FromBytes, ParserError};
-use crate::utils::hex_encode;
+use crate::parser::{cb58_output_len, DisplayableItem, FromBytes, ParserError, CB58_CHECKSUM_LEN};
+use crate::utils::bs58_encode;
 
 pub const CHAIN_ID_LEN: usize = 32;
 
@@ -73,17 +73,65 @@ impl DisplayableItem for ChainId<'_> {
         if item_n != 0 {
             return Err(ViewError::NoData);
         }
-        let prefix = pic_str!(b"0x"!);
-        let label = pic_str!(b"Chain ID");
-        title[..label.len()].copy_from_slice(label);
+        self.render_with_label(pic_str!(b"Chain ID"), title, message, page)
+    }
+}
 
-        // prefix
-        let mut out = [0; CHAIN_ID_LEN * 2 + 2];
-        let mut sz = prefix.len();
-        out[..prefix.len()].copy_from_slice(&prefix[..]);
+impl ChainId<'_> {
+    /// The chain ID in CB58 under `label`.
+    pub fn render_with_label(
+        &self,
+        label: &[u8],
+        title: &mut [u8],
+        message: &mut [u8],
+        page: u8,
+    ) -> Result<u8, ViewError> {
+        use bolos::hash::{Hasher, Sha256};
 
-        sz += hex_encode(self.0, &mut out[prefix.len()..]).map_err(|_| ViewError::Unknown)?;
+        title
+            .get_mut(..label.len())
+            .ok_or(ViewError::Unknown)?
+            .copy_from_slice(label);
 
-        handle_ui_message(&out[..sz], message, page)
+        // CB58, as avalanchego and the explorers print blockchain IDs
+        // (ids.ID.String()), rather than 64 hex digits nothing else shows.
+        let mut data = [0; CHAIN_ID_LEN + CB58_CHECKSUM_LEN];
+        data[..CHAIN_ID_LEN].copy_from_slice(&self.0[..]);
+
+        let checksum = Sha256::digest(&data[..CHAIN_ID_LEN]).map_err(|_| ViewError::Unknown)?;
+        data[CHAIN_ID_LEN..].copy_from_slice(&checksum[(Sha256::DIGEST_LEN - CB58_CHECKSUM_LEN)..]);
+
+        const MAX_SIZE: usize = cb58_output_len::<CHAIN_ID_LEN>();
+        let mut encoded = [0; MAX_SIZE];
+
+        let len = bs58_encode(data, &mut encoded[..]).map_err(|_| ViewError::Unknown)?;
+        handle_ui_message(&encoded[..len], message, page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chain_id_is_cb58() {
+        // The mainnet C-Chain ID, as avalanchego prints it.
+        let raw: [u8; CHAIN_ID_LEN] = [
+            0x04, 0x27, 0xd4, 0xb2, 0x2a, 0x2a, 0x78, 0xbc, 0xdd, 0xd4, 0x56, 0x74, 0x2c, 0xaf,
+            0x91, 0xb5, 0x6b, 0xad, 0xbf, 0xf9, 0x85, 0xee, 0x19, 0xae, 0xf1, 0x45, 0x73, 0xe7,
+            0x34, 0x3f, 0xd6, 0x52,
+        ];
+        let mut title = [0u8; 18];
+        let mut message = [0u8; 128];
+        ChainId::new(&raw)
+            .render_item(0, &mut title, &mut message, 0)
+            .unwrap();
+
+        let end = |b: &[u8]| b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        assert_eq!(&title[..end(&title)], b"Chain ID");
+        assert_eq!(
+            core::str::from_utf8(&message[..end(&message)]).unwrap(),
+            "2q9e4r6Mu3U68nU1fYjgbR6JvwrRx36CohpAX5UQxse55x1Q5"
+        );
     }
 }

@@ -33,8 +33,8 @@ use crate::{
     },
 };
 
-/// avalanchego's reward.PercentDenominator: the delegation fee and the
-/// uptime requirement are in millionths, 1_000_000 being 100%.
+/// avalanchego's reward.PercentDenominator: consumption rates, the delegation
+/// fee and the uptime requirement are in millionths, 1_000_000 being 100%.
 pub const PERCENT_DENOMINATOR: u64 = 1_000_000;
 
 /// The subnet parameters this transaction sets, shown after the fee.
@@ -44,7 +44,7 @@ const PARAMETER_ITEMS: u8 = 12;
 #[repr(C)]
 #[cfg_attr(test, derive(Debug))]
 pub struct TransformSubnetTx<'b> {
-    tx_header: Header<'b>,
+    pub tx_header: Header<'b>,
     pub base_tx: BaseTxFields<'b, PvmOutput<'b>>,
 
     subnet_id: SubnetId<'b>,
@@ -130,6 +130,16 @@ impl<'b> FromBytes<'b> for TransformSubnetTx<'b> {
 
         let (rem, uptime_requirement) = be_u32(rem)?;
 
+        // The four percentages are shown as such, which only makes sense
+        // within avalanchego's bounds; it refuses anything outside them.
+        if min_consumption_rate > max_consumption_rate
+            || max_consumption_rate > PERCENT_DENOMINATOR
+            || u64::from(min_delegation_fee) > PERCENT_DENOMINATOR
+            || u64::from(uptime_requirement) > PERCENT_DENOMINATOR
+        {
+            return Err(ParserError::ValueOutOfRange.into());
+        }
+
         let auth = unsafe { &mut *addr_of_mut!((*out).auth).cast() };
         let rem = SubnetAuth::from_bytes_into(rem, auth)?;
 
@@ -159,6 +169,14 @@ impl<'b> FromBytes<'b> for TransformSubnetTx<'b> {
 }
 
 impl TransformSubnetTx<'_> {
+    /// The item index of the Fee screen in render_item: it follows the
+    /// header, subnet id, asset id and base outputs. Transaction replaces
+    /// that screen where the network's AVAX asset id is not known.
+    pub fn fee_item(&self) -> Result<u8, ViewError> {
+        3u8.checked_add(self.base_tx.base_outputs_num_items()?)
+            .ok_or(ViewError::Unknown)
+    }
+
     pub fn disable_output_if(&mut self, address: &[u8]) {
         self.base_tx.disable_output_if(address);
     }
@@ -220,19 +238,19 @@ impl TransformSubnetTx<'_> {
                 let buffer = itoa_buffer.format(self.maximum_supply);
                 handle_ui_message(buffer.as_bytes(), message, page)
             }
+            // Rates are in millionths: 1000000 used to be shown as is, not
+            // as the 100% it means.
             2 => {
                 let label = pic_str!(b"Min consumption");
                 title[..label.len()].copy_from_slice(label);
 
-                let buffer = itoa_buffer.format(self.min_consumption_rate);
-                handle_ui_message(buffer.as_bytes(), message, page)
+                Self::render_percent(self.min_consumption_rate, message, page)
             }
             3 => {
                 let label = pic_str!(b"Max consumption");
                 title[..label.len()].copy_from_slice(label);
 
-                let buffer = itoa_buffer.format(self.max_consumption_rate);
-                handle_ui_message(buffer.as_bytes(), message, page)
+                Self::render_percent(self.max_consumption_rate, message, page)
             }
             4 => {
                 let label = pic_str!(b"Min valid. stake");
@@ -493,6 +511,50 @@ mod tests {
                 normal.iter().any(|s| s.contains(&format!("\"{label}\""))),
                 "no {label} screen"
             );
+        }
+    }
+
+    /// Rates, the delegation fee and the uptime requirement are millionths
+    /// shown as percentages; avalanchego refuses them past 100%, and a
+    /// minimum consumption rate above the maximum.
+    #[test]
+    fn transform_subnet_rejects_percentages_out_of_range() {
+        let data = SIMPLE_TRANSFORM_SUBNET;
+        let (_, tx) = TransformSubnetTx::from_bytes(data).unwrap();
+        let params = tx.asset_id.id().as_ptr() as usize - data.as_ptr() as usize + 32;
+
+        let min_rate = params + 16;
+        let max_rate = params + 24;
+        let delegation_fee = params + 56;
+        let uptime = params + 69;
+
+        let set_u64 = |at: usize, v: u64| {
+            let mut d = Vec::from(data);
+            d[at..at + 8].copy_from_slice(&v.to_be_bytes());
+            d
+        };
+        let set_u32 = |at: usize, v: u32| {
+            let mut d = Vec::from(data);
+            d[at..at + 4].copy_from_slice(&v.to_be_bytes());
+            d
+        };
+
+        // the offsets are right
+        assert_eq!(
+            TransformSubnetTx::from_bytes(&set_u64(max_rate, 1_000_000))
+                .unwrap()
+                .1
+                .max_consumption_rate,
+            1_000_000
+        );
+
+        for bad in [
+            set_u64(max_rate, 1_000_001),
+            set_u64(min_rate, tx.max_consumption_rate + 1),
+            set_u32(delegation_fee, 1_000_001),
+            set_u32(uptime, 1_000_001),
+        ] {
+            assert!(TransformSubnetTx::from_bytes(&bad).is_err());
         }
     }
 }

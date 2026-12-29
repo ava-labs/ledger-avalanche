@@ -24,8 +24,9 @@ use crate::checked_add;
 use crate::{
     handlers::handle_ui_message,
     parser::{
-        error::ParserError, nano_avax_to_fp_str, Address, AssetId, DisplayableItem, FromBytes,
-        Output, OutputLock, OutputType, SECPTransferOutput, U64_FORMATTED_SIZE,
+        error::ParserError, nano_avax_to_fp_str, outputs::render_units_of_asset, Address, AssetId,
+        DisplayableItem, FromBytes, Output, OutputLock, OutputType, SECPTransferOutput,
+        U64_FORMATTED_SIZE,
     },
 };
 
@@ -115,6 +116,35 @@ impl EVMOutput<'_> {
 
     pub fn asset_id(&self) -> &AssetId<'_> {
         &self.asset_id
+    }
+
+    /// Render one item, knowing the network's AVAX asset id (None where it
+    /// is not known). The amount is shown in AVAX only when it is AVAX;
+    /// otherwise as "<raw amount> units of asset <CB58 id>", as every other
+    /// output of another asset. Known networks only import AVAX (see
+    /// ImportTx), so this only changes the screen where AVAX is not known.
+    pub fn render_item_with_asset(
+        &self,
+        avax_asset: Option<&[u8; 32]>,
+        item_n: u8,
+        title: &mut [u8],
+        message: &mut [u8],
+        page: u8,
+    ) -> Result<u8, ViewError> {
+        use bolos::{pic_str, PIC};
+
+        if item_n == 0 && avax_asset != Some(self.asset_id.id()) {
+            let label = pic_str!(b"Amount");
+            return render_units_of_asset(
+                label,
+                self.amount,
+                self.asset_id.id(),
+                title,
+                message,
+                page,
+            );
+        }
+        self.render_item(item_n, title, message, page)
     }
 
     pub fn address(&self) -> &Address<'_> {

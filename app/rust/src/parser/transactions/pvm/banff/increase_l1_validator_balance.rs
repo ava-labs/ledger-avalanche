@@ -14,12 +14,11 @@
 *  limitations under the License.
 ********************************************************************************/
 use crate::checked_add;
-use crate::utils::hex_encode;
 use crate::{
     handlers::handle_ui_message,
     parser::{
         nano_avax_to_fp_str, BaseTxFields, DisplayableItem, FromBytes, Header, ParserError,
-        PvmOutput, PVM_INCREASE_L1_VALIDATOR_BALANCE, U64_FORMATTED_SIZE
+        PvmOutput, ValidationId, PVM_INCREASE_L1_VALIDATOR_BALANCE, U64_FORMATTED_SIZE
     },
 };
 use bolos::PIC;
@@ -137,21 +136,7 @@ impl DisplayableItem for IncreaseL1ValidatorBalanceTx<'_> {
                 let content = pic_str!(b"Transaction");
                 handle_ui_message(content, message, page)
             }
-            1 => {
-                let prefix = pic_str!(b"0x"!);
-                let label = pic_str!(b"Validator");
-                title[..label.len()].copy_from_slice(label);
-
-                // prefix
-                let mut out = [0; VALIDATION_ID_LEN * 2 + 2];
-                let mut sz = prefix.len();
-                out[..prefix.len()].copy_from_slice(&prefix[..]);
-
-                sz += hex_encode(self.validation_id, &mut out[prefix.len()..])
-                    .map_err(|_| ViewError::Unknown)?;
-
-                handle_ui_message(&out[..sz], message, page)
-            }
+            1 => ValidationId::new(self.validation_id).render_item(0, title, message, page),
             2 => {
                 let label = pic_str!(b"Amount(AVAX)");
                 title[..label.len()].copy_from_slice(label);

@@ -5,6 +5,7 @@ input_file: src/parser/testvectors/x_operation.json
 ---
 [
     "Operation": "Transaction",
+    "Network": "Fuji",
     "Transfer": "12345 units of asset 16qJFWMMHFy3xDdLmvUeyc2S6FrWRhJP51HsvDYdz9cWcm5W to ",
     "Address": "fuji1cv6yz28qvqfgah34yw3y53su39p6kzzehw5pj3",
     "Locked until": "1970-01-01 15:05:21 UTC",

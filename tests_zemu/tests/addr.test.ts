@@ -160,3 +160,53 @@ describe.each(models)('StandardPubKey [%s] - pubkey', function (m) {
     }
   })
 })
+
+// The app keeps handling APDUs while an address review is up, and each one is
+// written into G_io_apdu_buffer. The ed25519 address screen used to be drawn
+// from that buffer, so the injected bytes replaced the address the user was
+// verifying (Nano S+/X draw lazily, on each button press), and the failed
+// request below also left hdPath_len out of range for the path screen. Both
+// now come from copies staged when the review starts: the screens must match
+// the untouched golden.
+//
+// The approved reply is staged the same way, but Speculos cannot show that:
+// it hands the injected APDU's error reply to the exchange still waiting for
+// the original request, and the approved reply that follows is dropped. So
+// only the screens are asserted here.
+const INJECTION_MODELS = models.filter(({ name }) => ['nanox', 'nanosp', 'stax'].includes(name))
+
+async function injectApdu(sim: Zemu, apdu: Buffer): Promise<string> {
+  const url = `http://${(sim as any).host}:${sim.speculosApiPort}/apdu`
+  const resp = await fetch(url, {
+    method: 'POST',
+    body: JSON.stringify({ data: apdu.toString('hex') }),
+    headers: { 'Content-Type': 'application/json' },
+  })
+  const body: any = await resp.json()
+  return body.data
+}
+
+describe.each(INJECTION_MODELS)('StandardPubKey [%s] - injection', function (m) {
+  test('ShowAddr-ed25519 screens ignore an APDU injected during review', async function () {
+    const sim = new Zemu(m.path)
+    try {
+      await sim.start(defaultOptions(m))
+      const app = new AvalancheApp(sim.getTransport())
+      // Settled by Speculos with the injected request's error, see above.
+      const respReq = app.getAddressAndPubKey(APP_DERIVATION, true, undefined, undefined, 1).catch(() => undefined)
+
+      await sim.waitUntilScreenIsNot(sim.getMainMenuSnapshot())
+
+      // 80 02 00 01 with 75 bytes of 0xab: an ed25519 address request whose
+      // path length (0xab) is refused, after the bytes have overwritten the
+      // address the screen used to read.
+      const injected = Buffer.concat([Buffer.from([0x80, 0x02, 0x00, 0x01, 75]), Buffer.alloc(75, 0xab)])
+      await injectApdu(sim, injected)
+
+      await sim.compareSnapshotsAndApprove('.', `${m.prefix.toLowerCase()}-addr-ed25519`)
+      await respReq
+    } finally {
+      await sim.close()
+    }
+  })
+})

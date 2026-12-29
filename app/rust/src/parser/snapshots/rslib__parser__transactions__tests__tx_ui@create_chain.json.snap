@@ -5,6 +5,7 @@ input_file: app/src/parser/testvectors/create_chain.json
 ---
 [
     "CreateChain": "transaction",
+    "Network": "Local",
     "SubnetID": "24tZhrm8j8GCJRE9PomW8FaeqbgGS4UAQjJnqqn8pq5NwYSYV1",
     "ChainName": "EPIC AVM",
     "VMID": "jvYyfQTxGMJLuGWa55kdP2p2zSUYsQ5Raupu4TW34ZAUBAbtq",

@@ -33,6 +33,9 @@ zxerr_t addr_getNumItems(uint8_t *num_items);
 zxerr_t addr_getItem(uint8_t displayIdx, char *outKey, uint16_t outKeyLen, char *outValue, uint16_t outValueLen,
                      uint8_t pageIdx, uint8_t *pageCount);
 
+// Copy the path the ed25519 review shows. Call when that review starts.
+void addr_stage_ed25519_review(void);
+
 zxerr_t addr_getNumItemsEd25519(uint8_t *num_items);
 
 zxerr_t addr_getItemEd25519(uint8_t displayIdx, char *outKey, uint16_t outKeyLen, char *outVal, uint16_t outValLen,

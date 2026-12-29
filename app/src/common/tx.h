@@ -54,7 +54,8 @@ void tx_eth_addr();
 
 /// Parse a hash transaction that contains the root path
 /// plus the hash data to be signed
-const char *tx_avax_parse_hash();
+/// \return parser_ok, or the error (tx_err_msg_from_code gives its message)
+parser_error_t tx_avax_parse_hash();
 
 /// Parse an avax message that contains the root path
 /// plus the message data to be signed

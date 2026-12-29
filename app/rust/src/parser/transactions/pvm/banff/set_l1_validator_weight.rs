@@ -1,10 +1,9 @@
 use crate::checked_add;
-use crate::utils::hex_encode;
 use crate::{
     handlers::handle_ui_message,
     parser::{
         nano_avax_to_fp_str, AddressedCallPayload, BaseTxFields, DisplayableItem, FromBytes,
-        Header, ParserError, PvmOutput, WarpMessage, PVM_SET_L1_VALIDATOR_WEIGHT,
+        Header, ParserError, PvmOutput, ValidationId, WarpMessage, PVM_SET_L1_VALIDATOR_WEIGHT,
         U64_FORMATTED_SIZE,
     },
 };
@@ -139,21 +138,7 @@ impl DisplayableItem for SetL1ValidatorWeightTx<'_> {
                     let content = pic_str!(b"Transaction");
                     handle_ui_message(content, message, page)
                 }
-                1 => {
-                    let prefix = pic_str!(b"0x"!);
-                    let label = pic_str!(b"Validator");
-                    title[..label.len()].copy_from_slice(label);
-
-                    // prefix
-                    let mut out = [0; VALIDATION_ID_LEN * 2 + 2];
-                    let mut sz = prefix.len();
-                    out[..prefix.len()].copy_from_slice(&prefix[..]);
-
-                    sz += hex_encode(msg.validation_id, &mut out[prefix.len()..])
-                        .map_err(|_| ViewError::Unknown)?;
-
-                    handle_ui_message(&out[..sz], message, page)
-                }
+                1 => ValidationId::new(msg.validation_id).render_item(0, title, message, page),
                 2 => {
                     let label = pic_str!(b"Nonce");
                     title[..label.len()].copy_from_slice(label);

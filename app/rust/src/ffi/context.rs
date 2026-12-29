@@ -134,11 +134,16 @@ pub unsafe extern "C" fn _set_tx_hash(hash: *const u8, hash_len_bytes: u16) -> u
     // answers that review whatever happens next, so the parsed object is
     // forgotten here, and there has to be one: approving a review whose
     // object a later request failed to replace must not sign anything.
-    if !matches!(
-        super::take_parsed(),
-        Some(Instruction::SignAvaxTx | Instruction::SignAvaxMsg)
-    ) {
-        return ZxError::NoData as u16;
+    match super::take_parsed() {
+        Some(Instruction::SignAvaxTx) => {}
+        // Checked again here: the root is a separate global from the parsed
+        // message, and only a 44'/9000' root may sign one.
+        Some(Instruction::SignAvaxMsg) => {
+            if Sign::verify_message_root().is_err() {
+                return ZxError::NoData as u16;
+            }
+        }
+        _ => return ZxError::NoData as u16,
     }
 
     if hash_len_bytes != Sign::SIGN_HASH_SIZE as u16 {

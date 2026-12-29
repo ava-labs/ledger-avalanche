@@ -498,11 +498,229 @@ mod tests {
         );
         assert_eq!(Transaction::new(&mint).unwrap_err(), ParserError::UnexpectedType);
 
-        // On a custom network the AVAX asset is not known, so nothing is
-        // checked there.
+        // On a custom network the AVAX asset is not known, so nothing tells
+        // the fee asset from the other. The burn is not refused there but
+        // shown, per asset: see what_each_asset_burns_where_avax_is_unknown.
         let mut custom = burn.clone();
-        custom[6..10].copy_from_slice(&1337u32.to_be_bytes());
-        assert!(Transaction::new(&custom).is_ok());
+        custom[6..10].copy_from_slice(&CUSTOM.to_be_bytes());
+        let shown = screens(&custom, None);
+        let expected = format!("Burned: 1000000000000 units of asset {}", OTHER_ASSET_CB58);
+        assert!(shown.contains(&expected), "{:#?}", shown);
+
+        // producing more than consumed is still not a valid transaction
+        let mut custom = mint.clone();
+        custom[6..10].copy_from_slice(&CUSTOM.to_be_bytes());
+        assert_eq!(Transaction::new(&custom).unwrap_err(), ParserError::UnexpectedType);
+    }
+
+    // network id of a custom network, whose AVAX asset id is not known
+    const CUSTOM: u32 = 1337;
+    // CB58 of FUJI_AVAX
+    const FUJI_AVAX_CB58: &str = "U8iRqJoiJm8xZHAacmvYyZVwqQx6uDNtQeP3CQ6fcgQk3JqnK";
+
+    fn on_custom_network(mut tx: Vec<u8>) -> Vec<u8> {
+        tx[6..10].copy_from_slice(&CUSTOM.to_be_bytes());
+        tx
+    }
+
+    #[test]
+    fn what_each_asset_burns_where_avax_is_unknown() {
+        // Two assets in, two out. Moving two assets used to be refused here;
+        // the fee summed both and called the result AVAX.
+        let tx = on_custom_network(x_transfer(
+            &[
+                out(10_000_000_000, RECIPIENT),
+                out(89_999_000_000, CHANGE),
+                transferable(&OTHER_ASSET, secp_out(5, 0, 1, &[RECIPIENT])),
+            ],
+            &[input(1, &FUJI_AVAX, 100_000_000_000), input(2, &OTHER_ASSET, 7)],
+        ));
+        let shown = screens(&tx, Some(CHANGE));
+
+        // every amount names its asset, none says AVAX
+        assert!(!shown.iter().any(|s| s.contains("AVAX")), "{:#?}", shown);
+        for expected in [
+            format!("Transfer: 10000000000 units of asset {} to ", FUJI_AVAX_CB58),
+            format!("Transfer: 89999000000 units of asset {} to ", FUJI_AVAX_CB58),
+            format!("Transfer: 5 units of asset {} to ", OTHER_ASSET_CB58),
+            // one Burned screen per asset, in place of the fee
+            format!("Burned: 1000000 units of asset {}", FUJI_AVAX_CB58),
+            format!("Burned: 2 units of asset {}", OTHER_ASSET_CB58),
+        ] {
+            assert!(shown.contains(&expected), "{}: {:#?}", expected, shown);
+        }
+        assert!(!shown.iter().any(|s| s.starts_with("Fee")), "{:#?}", shown);
+
+        // an asset that burns nothing gets no Burned screen
+        let tx = on_custom_network(x_transfer(
+            &[
+                out(99_999_000_000, RECIPIENT),
+                transferable(&OTHER_ASSET, secp_out(7, 0, 1, &[RECIPIENT])),
+            ],
+            &[input(1, &FUJI_AVAX, 100_000_000_000), input(2, &OTHER_ASSET, 7)],
+        ));
+        let shown = screens(&tx, None);
+        let burned: Vec<_> = shown.iter().filter(|s| s.starts_with("Burned")).collect();
+        assert_eq!(burned, [&format!("Burned: 1000000 units of asset {}", FUJI_AVAX_CB58)]);
+
+        // and when none burns anything, a single screen says so
+        let tx = on_custom_network(x_transfer(
+            &[out(100_000_000_000, RECIPIENT)],
+            &[input(1, &FUJI_AVAX, 100_000_000_000)],
+        ));
+        let shown = screens(&tx, None);
+        let burned: Vec<_> = shown.iter().filter(|s| s.starts_with("Burned")).collect();
+        assert_eq!(burned, ["Burned: 0"]);
+    }
+
+    #[test]
+    fn funds_locked_names_its_asset_where_avax_is_unknown() {
+        let locked = p_base(
+            &[transferable(
+                &FUJI_AVAX,
+                stakeable_locked(YEAR_2100, secp_out(89_999_000_000, 0, 1, &[RECIPIENT])),
+            )],
+            &ins(),
+        );
+        let shown = screens(&on_custom_network(locked), None);
+        let expected = format!(
+            "Funds locked: 89999000000 units of asset {} until 2100-01-01 00:00:00 UTC",
+            FUJI_AVAX_CB58
+        );
+        assert!(shown.contains(&expected), "{:#?}", shown);
+    }
+
+    #[test]
+    fn auto_renewed_total_stake_per_asset_where_avax_is_unknown() {
+        use crate::parser::tx_builder::testvectors_path;
+
+        // "Total stake(AVAX)" summed the stake outputs of every asset there
+        let file = std::fs::File::open(testvectors_path("add_auto_renewed_validator.json")).unwrap();
+        let data: Vec<u8> = serde_json::from_reader(file).unwrap();
+        let shown = screens(&on_custom_network(data), None);
+        let totals: Vec<_> = shown.iter().filter(|s| s.starts_with("Total stake")).collect();
+        assert_eq!(
+            totals,
+            [&"Total stake: 1000000000 units of asset t64jLxDRmxo8y48WjbRALPAZuSDZ6qPVaaeDzxHA4oSojhLt"
+                .to_string()],
+            "{:#?}",
+            shown
+        );
+    }
+
+    #[test]
+    fn single_asset_where_avax_is_unknown() {
+        let tx = on_custom_network(x_transfer(
+            &[out(10_000_000_000, RECIPIENT), out(89_999_000_000, CHANGE)],
+            &ins(),
+        ));
+        let shown = screens(&tx, None);
+        assert_eq!(
+            shown.last().unwrap(),
+            &format!("Burned: 1000000 units of asset {}", FUJI_AVAX_CB58),
+            "{:#?}",
+            shown
+        );
+    }
+
+    #[test]
+    fn outputs_exceeding_inputs_are_refused_where_avax_is_unknown() {
+        // the second asset produces one unit more than it consumes
+        let tx = on_custom_network(x_transfer(
+            &[
+                out(10_000_000_000, RECIPIENT),
+                transferable(&OTHER_ASSET, secp_out(8, 0, 1, &[RECIPIENT])),
+            ],
+            &[input(1, &FUJI_AVAX, 100_000_000_000), input(2, &OTHER_ASSET, 7)],
+        ));
+        assert_eq!(Transaction::new(&tx).unwrap_err(), ParserError::UnexpectedType);
+
+        // so does the asset the fee would be paid in
+        let tx = on_custom_network(x_transfer(
+            &[out(100_000_000_001, RECIPIENT)],
+            &[input(1, &FUJI_AVAX, 100_000_000_000)],
+        ));
+        assert_eq!(Transaction::new(&tx).unwrap_err(), ParserError::UnexpectedType);
+    }
+
+    #[test]
+    fn any_number_of_assets_where_avax_is_unknown() {
+        use crate::parser::{ParserError, Transaction};
+
+        // Moving more than 8 assets used to be refused here, to bound a
+        // fixed-size per-asset table. Twelve assets, each burning one unit:
+        // every one is transferred and burned on screen, once.
+        const ASSETS: u8 = 12;
+        let tx = |produced: u64| {
+            let outs: Vec<_> = (0..ASSETS)
+                .map(|a| transferable(&[a + 1; 32], secp_out(produced, 0, 1, &[RECIPIENT])))
+                .collect();
+            let ins: Vec<_> = (0..ASSETS).map(|a| input(a, &[a + 1; 32], 2)).collect();
+            on_custom_network(x_transfer(&outs, &ins))
+        };
+        assert!(Transaction::new(&tx(1)).is_ok());
+
+        let shown = screens(&tx(1), None);
+        let distinct = |prefix: &str| {
+            let mut found: Vec<_> = shown.iter().filter(|s| s.starts_with(prefix)).collect();
+            let all = found.len();
+            found.sort();
+            found.dedup();
+            assert_eq!(found.len(), all, "{:#?}", shown);
+            all
+        };
+        assert_eq!(distinct("Transfer: 1 units of asset "), ASSETS as usize);
+        assert_eq!(distinct("Burned: 1 units of asset "), ASSETS as usize);
+        assert_eq!(distinct("Burned"), ASSETS as usize);
+        // in the order the assets first appear, the order they are sent in
+        let ids = |prefix: &str, suffix: &str| -> Vec<String> {
+            shown
+                .iter()
+                .filter_map(|s| s.strip_prefix(prefix))
+                .map(|s| s.trim_end_matches(suffix).to_string())
+                .collect()
+        };
+        assert_eq!(
+            ids("Burned: 1 units of asset ", ""),
+            ids("Transfer: 1 units of asset ", " to ")
+        );
+
+        // producing more of an asset than it consumes is still refused
+        assert_eq!(Transaction::new(&tx(3)).unwrap_err(), ParserError::UnexpectedType);
+    }
+
+    #[test]
+    fn nothing_is_hidden_as_change_where_avax_is_unknown() {
+        // The change rule only hides AVAX. Where AVAX is not known it hides
+        // nothing: every output is shown, whatever change path is given.
+        let outs = [
+            out(10_000_000_000, RECIPIENT),
+            out(89_999_000_000, CHANGE),
+            transferable(&OTHER_ASSET, secp_out(5, 0, 1, &[CHANGE])),
+        ];
+        let ins = [input(1, &FUJI_AVAX, 100_000_000_000), input(2, &OTHER_ASSET, 5)];
+        for tx in [x_transfer(&outs, &ins), p_base(&outs, &ins)] {
+            let tx = on_custom_network(tx);
+            assert_eq!(screens(&tx, Some(CHANGE)), screens(&tx, None));
+            let shown = screens(&tx, Some(CHANGE));
+            assert!(shown.iter().any(|s| s.contains("89999000000 units")), "{:#?}", shown);
+            assert!(shown.iter().any(|s| s.contains(": 5 units of asset")), "{:#?}", shown);
+        }
+
+        // nor are stake outputs, which the same rule hides on known networks
+        let stake = [out(2_000_000_000_000, CHANGE)];
+        let delegation = add_delegator(
+            &[out(1_000_000, CHANGE)],
+            &[input(1, &FUJI_AVAX, 2_000_002_000_000)],
+            &stake,
+            owners(0, 1, &[CHANGE]),
+        );
+        let known = screens(&delegation, Some(CHANGE));
+        assert!(!known.iter().any(|s| s.starts_with("Stake")), "{:#?}", known);
+        let custom = on_custom_network(delegation);
+        let shown = screens(&custom, Some(CHANGE));
+        assert_eq!(shown, screens(&custom, None));
+        assert!(shown.iter().any(|s| s.starts_with("Stake: 2000000000000 units")), "{:#?}", shown);
     }
 
     #[test]

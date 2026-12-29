@@ -18,3 +18,6 @@
 
 uint16_t action_addrResponseLen;
 uint16_t action_txResponseLen;
+
+uint8_t action_addr_staged_reply[ACTION_ADDR_REPLY_MAX];
+uint16_t action_addr_staged_len;

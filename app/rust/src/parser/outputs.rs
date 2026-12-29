@@ -17,7 +17,8 @@ use core::ops::Deref;
 
 use crate::handlers::handle_ui_message;
 use crate::parser::{
-    asset_id::ASSET_ID_CB58_MAX_LEN, nano_avax_to_fp_str, timestamp_to_str_date, u64_to_str,
+    asset_id::{cb58_encode_id, ASSET_ID_CB58_MAX_LEN, ASSET_ID_LEN},
+    nano_avax_to_fp_str, timestamp_to_str_date, u64_to_str,
     Address, AssetId, DisplayableItem, FromBytes, ObjectList, ParserError, U64_FORMATTED_SIZE,
 };
 use crate::sys::ViewError;
@@ -259,7 +260,9 @@ where
                 let label = pic_str!(b"Funds locked");
                 title[..label.len()].copy_from_slice(label);
 
-                self.write_amount(secp.amount, avax_asset, false, &mut text)?;
+                // Where the network's AVAX asset is not known, every amount
+                // screen names its asset, this one included.
+                self.write_amount(secp.amount, avax_asset, avax_asset.is_none(), &mut text)?;
                 push(&mut text, pic_str!(b" until "!))?;
                 let date = timestamp_to_str_date(locktime).map_err(|_| ViewError::Unknown)?;
                 push(&mut text, date.as_slice())?;
@@ -288,17 +291,13 @@ where
             return push(text, pic_str!(b" AVAX"!));
         }
 
+        if with_asset {
+            return push_units_of_asset(amount, self.asset_id.id(), text);
+        }
+
         let n = u64_to_str(amount, &mut num[..]).map_err(|_| ViewError::Unknown)?;
         push(text, n)?;
-        push(text, pic_str!(b" units"!))?;
-
-        if with_asset {
-            push(text, pic_str!(b" of asset "!))?;
-            let mut id = [0; ASSET_ID_CB58_MAX_LEN];
-            let len = self.asset_id.cb58_into(&mut id)?;
-            push(text, &id[..len])?;
-        }
-        Ok(())
+        push(text, pic_str!(b" units"!))
     }
 
     /// Whether this output may be left off the review as change to
@@ -377,6 +376,42 @@ where
 fn push(text: &mut ArrayVec<u8, 128>, bytes: &[u8]) -> Result<(), ViewError> {
     text.try_extend_from_slice(bytes)
         .map_err(|_| ViewError::Unknown)
+}
+
+/// Append "<amount> units of asset <CB58 id>" to `text`: an amount of an
+/// asset whose denomination the device does not know, in raw units, with the
+/// asset it is in. At most 20 + 16 + ASSET_ID_CB58_MAX_LEN bytes.
+pub(crate) fn push_units_of_asset(
+    amount: u64,
+    asset: &[u8; ASSET_ID_LEN],
+    text: &mut ArrayVec<u8, 128>,
+) -> Result<(), ViewError> {
+    use bolos::{pic_str, PIC};
+
+    let mut num = [0; U64_FORMATTED_SIZE + 2];
+    let n = u64_to_str(amount, &mut num[..]).map_err(|_| ViewError::Unknown)?;
+    push(text, n)?;
+    push(text, pic_str!(b" units of asset "!))?;
+
+    let mut id = [0; ASSET_ID_CB58_MAX_LEN];
+    let len = cb58_encode_id(asset, &mut id)?;
+    push(text, &id[..len])
+}
+
+/// Render a screen titled `label` reading "<amount> units of asset <CB58>".
+pub(crate) fn render_units_of_asset(
+    label: &[u8],
+    amount: u64,
+    asset: &[u8; ASSET_ID_LEN],
+    title: &mut [u8],
+    message: &mut [u8],
+    page: u8,
+) -> Result<u8, ViewError> {
+    title[..label.len()].copy_from_slice(label);
+
+    let mut text = ArrayVec::<u8, 128>::new();
+    push_units_of_asset(amount, asset, &mut text)?;
+    handle_ui_message(&text, message, page)
 }
 
 // Important: do not change the repr attribute,

@@ -48,6 +48,8 @@ mod warp_message;
 
 #[cfg(feature = "banff")]
 mod proof_of_possession;
+#[cfg(feature = "banff")]
+mod validation_id;
 
 #[cfg(test)]
 mod snapshots_common;
@@ -81,6 +83,8 @@ pub use pchain_owner::PchainOwner;
 pub use pvm_output::PvmOutput;
 pub use subnet_auth::SubnetAuth;
 pub use subnet_id::*;
+#[cfg(feature = "banff")]
+pub use validation_id::ValidationId;
 pub use transactions::*;
 pub use utils::*;
 pub use utxo_id::UtxoId;

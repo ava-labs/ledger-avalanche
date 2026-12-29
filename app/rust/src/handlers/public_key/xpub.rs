@@ -18,7 +18,7 @@ use core::{convert::TryFrom, mem::MaybeUninit, ptr::addr_of_mut};
 use zemu_sys::{Show, ViewError, Viewable};
 
 use crate::{
-    constants::{ApduError as Error, BIP32_PATH_ROOT_1, MAX_BIP32_PATH_DEPTH},
+    constants::{ApduError as Error, MAX_BIP32_PATH_DEPTH},
     crypto,
     dispatcher::ApduHandler,
     handlers::handle_ui_message,
@@ -27,7 +27,7 @@ use crate::{
         crypto::{bip32::BIP32Path, CHAIN_CODE_LEN},
         PIC,
     },
-    utils::{ApduBufferRead, ApduPanic},
+    utils::{bip32_to_str, ApduBufferRead, ApduPanic, BIP32_PATH_STR_MAX_LEN},
 };
 
 use super::{AddrUI, AddrUIInitError, AddrUIInitializer, GetPublicKey};
@@ -41,11 +41,11 @@ impl GetExtendedPublicKey {
         path: BIP32Path<MAX_BIP32_PATH_DEPTH>,
         ui: &mut MaybeUninit<ExtendedPubkeyUI>,
     ) -> Result<(), Error> {
-        let path_component_1 = *path.components().get(1).ok_or(Error::DataInvalid)?;
+        if path.components().len() < 2 {
+            return Err(Error::DataInvalid);
+        }
 
         let mut initializer = ExtendedPubkeyUIInitializer::new(ui);
-        initializer.set_is_avm(path_component_1 == BIP32_PATH_ROOT_1);
-
         initializer.initialize_inner(path, chain_id, hrp)?;
 
         initializer.finalize().map_err(|_| Error::ExecutionError)
@@ -142,7 +142,6 @@ impl ApduHandler for GetExtendedPublicKey {
 
 pub struct ExtendedPubkeyUI {
     addr_ui: AddrUI,
-    is_avm: bool,
 }
 
 impl ExtendedPubkeyUI {
@@ -160,26 +159,11 @@ pub struct ExtendedPubkeyUIInitializer<'ui> {
 
 impl<'ui> ExtendedPubkeyUIInitializer<'ui> {
     pub fn new(ui: &'ui mut MaybeUninit<ExtendedPubkeyUI>) -> Self {
-        unsafe {
-            let ui = ui.as_mut_ptr();
-            addr_of_mut!((*ui).is_avm).write(true);
-        }
-
         Self {
             ui,
             inner_ui_init: false,
             // chain_code_init: false,
         }
-    }
-
-    /// Override type of AddrUI between EVM or AVM
-    pub fn set_is_avm(&mut self, is_avm: bool) -> &mut Self {
-        unsafe {
-            let ui = self.ui.as_mut_ptr();
-            addr_of_mut!((*ui).is_avm).write(is_avm);
-        }
-
-        self
     }
 
     fn addr_ui_initializer(&mut self) -> AddrUIInitializer<'ui> {
@@ -247,13 +231,14 @@ impl Viewable for ExtendedPubkeyUI {
                 let title_content = pic_str!(b"Path");
                 title[..title_content.len()].copy_from_slice(title_content);
 
-                let path = if self.is_avm {
-                    pic_str!("m/44'/9000'/0'")
-                } else {
-                    pic_str!("m/44'/60'/0'")
-                };
+                // The path the key is exported for, not a fixed account-0
+                // path: any path under the allowed roots can be requested.
+                let path = self.addr_ui.path().map_err(|_| ViewError::Unknown)?;
+                let mut path_str = [0; BIP32_PATH_STR_MAX_LEN];
+                let len = bip32_to_str(path.components(), &mut path_str)
+                    .map_err(|_| ViewError::Unknown)?;
 
-                handle_ui_message(path.as_bytes(), message, page)
+                handle_ui_message(&path_str[..len], message, page)
             }
             _ => Err(ViewError::NoData),
         }
@@ -282,5 +267,42 @@ impl Viewable for ExtendedPubkeyUI {
 
     fn reject(&mut self, _: &mut [u8]) -> (usize, u16) {
         (0, Error::CommandNotAllowed as _)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::file_serial;
+    use std::string::String;
+
+    fn rendered_path(path: &[u32]) -> String {
+        let path = BIP32Path::<MAX_BIP32_PATH_DEPTH>::new(path.iter().copied()).unwrap();
+        let mut ui = MaybeUninit::uninit();
+        GetExtendedPublicKey::initialize_ui(b"avax", &[0; 32], path, &mut ui).unwrap();
+        let mut ui = unsafe { ui.assume_init() };
+
+        let mut title = [0u8; 32];
+        let mut message = [0u8; 128];
+        ui.render_item(1, &mut title, &mut message, 0).unwrap();
+
+        assert_eq!(&title[..4], b"Path");
+        let end = message.iter().position(|&c| c == 0).unwrap();
+        String::from_utf8(message[..end].to_vec()).unwrap()
+    }
+
+    // The review used to show a fixed m/44'/9000'/0' (or m/44'/60'/0') for
+    // whatever path was exported.
+    #[test]
+    #[cfg_attr(not(miri), file_serial(path))]
+    fn xpub_review_shows_exported_path() {
+        assert_eq!(
+            rendered_path(&[0x8000_002c, 0x8000_2328, 0x8000_0005, 1]),
+            "m/44'/9000'/5'/1"
+        );
+        assert_eq!(
+            rendered_path(&[0x8000_002c, 0x8000_003c, 0x8000_0002]),
+            "m/44'/60'/2'"
+        );
     }
 }

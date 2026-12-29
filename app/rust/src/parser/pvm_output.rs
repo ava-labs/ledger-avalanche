@@ -16,7 +16,7 @@
 use crate::{
     handlers::handle_ui_message,
     parser::{
-        error::ParserError, nano_avax_to_fp_str, timestamp_to_date, timestamp_to_str_date, Address,
+        error::ParserError, timestamp_to_date, timestamp_to_str_date, u64_to_str, Address,
         DisplayableItem,
         FromBytes, Output, OutputLock, OutputType, SECPOutputOwners, SECPTransferOutput,
         FORMATTED_STR_DATE_LEN, U64_FORMATTED_SIZE
@@ -35,7 +35,9 @@ use zemu_sys::ViewError;
 // buffer on which we write other information so that we need
 // its length to initialize such buffer and having the length defined as a constant and the
 // literal inlined can lead to len mismatch which can cause overlapping.
-const AVAX_UNTIL: &[u8; 12] = b" AVAX until ";
+// Asset-neutral: the output does not know its asset. Reviews that do
+// (TransferableOutput::render_item_with_hrp) write this screen themselves.
+const UNITS_UNTIL: &[u8; 13] = b" units until ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -174,25 +176,26 @@ impl DisplayableItem for PvmOutput<'_> {
             // render "locked" informations which inner output DO not know nothing about
             // only after rendering all inner_output items
             x if x == num_inner_items && self.is_locked() => {
-                // legacy app displays:
-                // 'Funds locked', body: '0.5 AVAX until 2021-05-31 21:28:00 UTC'},
-                // so lets do the same thing
+                // 'Funds locked', body: '<amount> units until <date>'. The
+                // legacy app's '0.5 AVAX until ...' is written by
+                // TransferableOutput::render_item_with_hrp, which knows the
+                // asset; this output does not.
                 let t = pic_str!(b"Funds locked");
                 title[..t.len()].copy_from_slice(t);
 
-                let avax_until = PIC::new(AVAX_UNTIL).into_inner();
-                let mut content = [0; AVAX_UNTIL.len()
+                let units_until = PIC::new(UNITS_UNTIL).into_inner();
+                let mut content = [0; UNITS_UNTIL.len()
                     + FORMATTED_STR_DATE_LEN
                     + U64_FORMATTED_SIZE
                     + 2];
                 // write the amount
                 let amount = self.amount().ok_or(ViewError::Unknown)?;
-                let num_len = nano_avax_to_fp_str(amount, &mut content[..])
+                let num_len = u64_to_str(amount, &mut content[..])
                     .map_err(|_| ViewError::Unknown)?
                     .len();
-                // write avax until
-                let mut total_len = num_len + avax_until.len();
-                content[num_len..total_len].copy_from_slice(avax_until);
+                // write units until
+                let mut total_len = num_len + units_until.len();
+                content[num_len..total_len].copy_from_slice(units_until);
                 // finally, write the date
                 let locktime = self.locktime.ok_or(ViewError::NoData)?;
                 let date_str = timestamp_to_str_date(locktime).map_err(|_| ViewError::Unknown)?;
@@ -243,7 +246,10 @@ mod tests {
         let data = locked_output(1_735_689_600);
         let (_, output) = PvmOutput::from_bytes(&data).unwrap();
         assert_eq!(output.locktime, Some(1_735_689_600));
-        assert_eq!(locked_line(&output), "1 AVAX until 2025-01-01 00:00:00 UTC");
+        assert_eq!(
+            locked_line(&output),
+            "1000000000 units until 2025-01-01 00:00:00 UTC"
+        );
     }
 
     #[test]

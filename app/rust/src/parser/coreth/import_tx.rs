@@ -93,7 +93,10 @@ impl<'b> FromBytes<'b> for ImportTx<'b> {
         // Since Banff coreth rejects imports of anything but AVAX
         // (ErrImportNonAVAXInputBanff, ErrImportNonAVAXOutputBanff). Refuse
         // them here as well: the amounts are shown with AVAX's denomination
-        // and the fee is only meaningful in AVAX.
+        // and the fee is only meaningful in AVAX. Where the AVAX asset id is
+        // not known (custom and devnet networks) nothing tells AVAX apart:
+        // every amount is shown with its asset instead, and Transaction
+        // replaces the fee with what each asset burns.
         if let Some(avax) = unsafe { (*header).avax_asset_id() } {
             let inputs = unsafe { inputs.assume_init_ref() };
             let outs = unsafe { outs.assume_init_ref() };
@@ -229,7 +232,8 @@ impl<'b> ImportTx<'b> {
         };
 
         let obj = self.outputs.get_obj_if(filter).ok_or(ViewError::NoData)?;
-        obj.render_item(obj_item_n, title, message, page)
+        let avax = self.tx_header.avax_asset_id();
+        obj.render_item_with_asset(avax, obj_item_n, title, message, page)
     }
 
     fn render_import_description(
@@ -335,6 +339,47 @@ mod tests {
                 at
             );
         }
+    }
+
+    #[test]
+    fn imported_amounts_name_their_asset_where_avax_is_unknown() {
+        use crate::parser::tx_builder::screens;
+        use crate::parser::AVAX_ASSET_ID_LOCAL;
+        use std::prelude::v1::*;
+
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/parser/testvectors/c_import_from_x.json"
+        );
+        let data: Vec<u8> =
+            serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        let known = screens(&data, None);
+        assert!(known.iter().any(|s| s.starts_with("Fee")), "{:#?}", known);
+
+        // On a custom network the same amounts, in what is AVAX on a local
+        // network, were shown with AVAX's decimals and the fee as AVAX.
+        let mut custom = data.clone();
+        custom[6..10].copy_from_slice(&1337u32.to_be_bytes());
+        let shown = screens(&custom, None);
+        let mut cb58 = [0; crate::parser::asset_id::ASSET_ID_CB58_MAX_LEN];
+        let len = crate::parser::asset_id::cb58_encode_id(&AVAX_ASSET_ID_LOCAL, &mut cb58).unwrap();
+        let cb58 = core::str::from_utf8(&cb58[..len]).unwrap();
+
+        let amounts: Vec<_> = shown.iter().filter(|s| s.starts_with("Amount: ")).collect();
+        assert!(!amounts.is_empty(), "{:#?}", shown);
+        for amount in amounts {
+            assert!(
+                amount.ends_with(&format!(" units of asset {}", cb58)),
+                "{:#?}",
+                shown
+            );
+        }
+        assert!(!shown.iter().any(|s| s.starts_with("Fee")), "{:#?}", shown);
+        assert!(
+            shown.iter().any(|s| s.starts_with("Burned: ")),
+            "{:#?}",
+            shown
+        );
     }
 
     const DATA: &[u8] = &[

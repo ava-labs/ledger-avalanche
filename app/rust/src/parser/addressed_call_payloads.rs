@@ -1,6 +1,6 @@
 use crate::parser::{
     proof_of_possession::BLS_PUBKEY_LEN, FromBytes, NodeId, ParserError, PchainOwner, SubnetId,
-    PAYLOAD_MIN_LEN, PVM_REGISTER_L1_VALIDATOR_TYPE, PVM_SET_L1_VALIDATOR_WEIGHT_TYPE,
+    NODE_ID_LEN, PAYLOAD_MIN_LEN, PVM_REGISTER_L1_VALIDATOR_TYPE, PVM_SET_L1_VALIDATOR_WEIGHT_TYPE,
     VALIDATION_ID_LEN,
 };
 use core::mem::MaybeUninit;
@@ -37,8 +37,12 @@ impl<'b> FromBytes<'b> for RegisterL1ValidatorMessage<'b> {
         let subnet_id = unsafe { &mut *core::ptr::addr_of_mut!((*out).subnet_id).cast() };
         let rem = SubnetId::from_bytes_into(input, subnet_id)?;
 
-        // Node id size, not used
-        let (rem, _node_size) = be_u32(rem)?;
+        // The NodeID is a length-prefixed byte slice; it has to be exactly
+        // the 20 bytes parsed below, or every field after it is misread.
+        let (rem, node_size) = be_u32(rem)?;
+        if node_size as usize != NODE_ID_LEN {
+            return Err(ParserError::InvalidLength.into());
+        }
 
         // node_id
         let node_id = unsafe { &mut *addr_of_mut!((*out).node_id).cast() };
@@ -168,6 +172,50 @@ impl<'b> AddressedCallPayload<'b> {
                 Ok(AddressedCallPayload::SetL1ValidatorWeight(msg))
             }
             _ => Err(ParserError::InvalidTypeId),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::prelude::v1::*;
+
+    use crate::parser::Transaction;
+
+    /// The NodeID's length prefix has to say 20: any other value means the
+    /// fields after it are not where the parser reads them.
+    #[test]
+    fn register_l1_validator_message_rejects_wrong_node_id_length() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/parser/testvectors/register_l1_validator.json"
+        );
+        let data: Vec<u8> = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        let tx = Transaction::new(&data).unwrap();
+        let Transaction::RegisterL1Validator(tx) = tx else {
+            panic!("not a RegisterL1Validator");
+        };
+        let super::AddressedCallPayload::RegisterL1Validator(ref msg) =
+            tx.warp_message.payload.payload
+        else {
+            panic!("not a RegisterL1Validator message");
+        };
+
+        let mut node_id = 20u32.to_be_bytes().to_vec();
+        node_id.extend_from_slice(msg.node_id.node_id);
+        let at = data
+            .windows(node_id.len())
+            .position(|w| w == &node_id[..])
+            .expect("NodeID in vector");
+
+        for len in [0u32, 19, 21, 0xffff_ffff] {
+            let mut tampered = data.clone();
+            tampered[at..at + 4].copy_from_slice(&len.to_be_bytes());
+            assert!(
+                Transaction::new(&tampered).is_err(),
+                "length {} accepted",
+                len
+            );
         }
     }
 }

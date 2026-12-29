@@ -23,7 +23,7 @@ use crate::{
     constants::ApduError as Error,
     dispatcher::ApduHandler,
     handlers::{
-        avax::{sign_hash::Sign as SignHash, verify_avax_root_path},
+        avax::{sign_hash::Sign as SignHash, verify_message_root_path},
         resources::{HASH, PATH},
     },
     parser::{AvaxMessage, DisplayableItem},
@@ -50,8 +50,9 @@ impl Sign {
         flags: &mut u32,
     ) -> Result<u32, Error> {
         let root_path = BIP32Path::read(init_data).map_err(|_| Error::DataInvalid)?;
-        // Must be a canonical AVAX signing root (m/44'/9000'/account').
-        verify_avax_root_path(&root_path)?;
+        // Must be an X/P-Chain signing root (m/44'/9000'/account'): see
+        // avax::signing::Sign::verify_message_root.
+        verify_message_root_path(&root_path)?;
 
         unsafe {
             crate::lock_mut!(PATH).lock(Self).replace(root_path);

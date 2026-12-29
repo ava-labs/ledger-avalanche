@@ -160,6 +160,15 @@ impl DisplayableItem for AddDelegatorTx<'_> {
 }
 
 impl<'b> AddDelegatorTx<'b> {
+    /// The item index of the validator's "Total stake" screen in
+    /// render_item: item 3 of the validator, which follows the header and
+    /// the base outputs. Transaction replaces that screen where the
+    /// network's AVAX asset id is not known.
+    pub fn total_stake_item(&self) -> Result<u8, ViewError> {
+        4u8.checked_add(self.base_tx.base_outputs_num_items()?)
+            .ok_or(ViewError::Unknown)
+    }
+
     pub fn disable_output_if(&mut self, address: &[u8]) {
         // for this stake transaction, transfer information
         // is not important so even if there is only one

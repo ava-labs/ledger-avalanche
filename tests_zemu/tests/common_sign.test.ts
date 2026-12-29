@@ -31,14 +31,26 @@ const pathSuffix = (account: number, index: number) => {
   return out
 }
 
-const rejectCurrentReview = async (sim: Zemu, model: (typeof models)[number]) => {
+const rejectCurrentReview = async (sim: Zemu, model: (typeof models)[number], isBlindSigning = false) => {
   if (!isTouchDevice(model.name)) {
     await sim.navigateUntilText('.', 'unused', 'REJECT', true, false)
     return
   }
 
-  const nav = new TouchNavigation(model.name, [ButtonKind.RejectButton, ButtonKind.ConfirmYesButton])
+  // A blind-signing review opens on a warning page; its button at the reject
+  // position continues to the review (see Zemu's navigateUntilText).
+  const buttons = isBlindSigning
+    ? [ButtonKind.RejectButton, ButtonKind.RejectButton, ButtonKind.ConfirmYesButton]
+    : [ButtonKind.RejectButton, ButtonKind.ConfirmYesButton]
+  const nav = new TouchNavigation(model.name, buttons)
   await sim.navigate('.', 'unused', nav.schedule, true, false)
+}
+
+// Approve the review on screen without taking snapshots, the same navigation
+// compareSnapshotsAndApprove performs. A blind-signing review (sign-hash under
+// the 44'/60' root) opens on a warning page first.
+const approveReview = async (sim: Zemu, isBlindSigning = false) => {
+  await sim.navigateUntilText('.', 'unused', sim.startOptions.approveKeyword, true, false, 0, 15000, true, true, isBlindSigning)
 }
 
 // @ts-ignore
@@ -116,6 +128,7 @@ describe.each(models)('signHash [%s]', function (m) {
     try {
       await sim.start(defaultOptions(m))
       const app = new AvalancheApp(sim.getTransport())
+      // A 44'/9000' root needs no blind-signing setting and shows no warning.
       const message = 'AvalancheApp'
       const msg = Buffer.from(sha256(message), 'hex')
 
@@ -224,12 +237,16 @@ describe.each(REJECTION_REGRESSION_MODELS)('signHash rejection [%s]', function (
   })
 })
 
-// m/44'/9000'/0', serialized the way the SDK sends the signing root
-const signingRoot = () => {
+const AVAX_COIN = 0x80002328 // 9000'
+const ETH_COIN = 0x8000003c // 60'
+
+// m/44'/<coin>'/0' (m/44'/9000'/0' by default), serialized the way the SDK
+// sends the signing root
+const signingRoot = (coin = AVAX_COIN) => {
   const out = Buffer.alloc(13)
   out.writeUInt8(3, 0)
   out.writeUInt32BE(0x8000002c, 1)
-  out.writeUInt32BE(0x80002328, 5)
+  out.writeUInt32BE(coin, 5)
   out.writeUInt32BE(0x80000000, 9)
   return out
 }
@@ -248,8 +265,7 @@ describe.each(REJECTION_REGRESSION_MODELS)('signHash refused suffix [%s]', funct
 
       const review = transport.send(0x80, 0x04, 0x01, 0x00, Buffer.concat([signingRoot(), hash]))
       await sim.waitUntilScreenIsNot(sim.getMainMenuSnapshot())
-      // Same navigation compareSnapshotsAndApprove performs, without snapshots.
-      await sim.navigateUntilText('.', 'unused', sim.startOptions.approveKeyword, true, false)
+      await approveReview(sim)
       await review
 
       // Depth 3 where the app expects a two-component suffix.
@@ -317,7 +333,7 @@ describe.each(REJECTION_REGRESSION_MODELS)('signHash last suffix [%s]', function
 
       const review = transport.send(0x80, 0x04, 0x01, 0x00, Buffer.concat([signingRoot(), hash]))
       await sim.waitUntilScreenIsNot(sim.getMainMenuSnapshot())
-      await sim.navigateUntilText('.', 'unused', sim.startOptions.approveKeyword, true, false)
+      await approveReview(sim)
       await review
 
       // LAST_MESSAGE suffix: signs and ends the session
@@ -327,6 +343,114 @@ describe.each(REJECTION_REGRESSION_MODELS)('signHash last suffix [%s]', function
       await expect(transport.send(0x80, 0x04, 0x03, 0x00, pathSuffix(0, 1))).rejects.toMatchObject({
         statusCode: LedgerError.ExecutionError,
       })
+    } finally {
+      await sim.close()
+    }
+  })
+})
+
+describe.each(REJECTION_REGRESSION_MODELS)('signHash failed first message [%s]', function (m) {
+  // A FIRST_MESSAGE that fails to parse must end any earlier session. Before,
+  // the cleanup for that case lived only in Rust code the device never runs,
+  // so the (PATH, HASH) approved for the earlier request stayed live and a
+  // following suffix still signed it.
+  test('a refused first message releases the earlier session', async function () {
+    const sim = new Zemu(m.path)
+    try {
+      await sim.start(defaultOptions(m))
+      const transport = sim.getTransport()
+      const hash = Buffer.from(sha256('Earlier Avalanche hash'), 'hex')
+
+      const review = transport.send(0x80, 0x04, 0x01, 0x00, Buffer.concat([signingRoot(), hash]))
+      await sim.waitUntilScreenIsNot(sim.getMainMenuSnapshot())
+      await approveReview(sim)
+      await review
+
+      // The session is live: a suffix signs.
+      const signature = await transport.send(0x80, 0x04, 0x03, 0x00, pathSuffix(0, 0))
+      expect(signature.length).toEqual(65 + 2)
+
+      // New request, hash one byte short: refused while parsing
+      // (APDU_CODE_DATA_INVALID, 0x6984).
+      await expect(
+        transport.send(0x80, 0x04, 0x01, 0x00, Buffer.concat([signingRoot(), hash.subarray(0, 31)])),
+      ).rejects.toMatchObject({ statusCode: 0x6984 })
+
+      await expect(transport.send(0x80, 0x04, 0x02, 0x00, pathSuffix(0, 0))).rejects.toMatchObject({
+        statusCode: LedgerError.ExecutionError,
+      })
+    } finally {
+      await sim.close()
+    }
+  })
+})
+
+describe.each(models)('signHash blind signing off [%s]', function (m) {
+  // The device cannot tell what a sign-hash digest is the hash of. Under the
+  // 44'/60' root it can be any EVM transaction or message signed with the
+  // user's Ethereum key, so that is blind signing: with the setting off the
+  // request must be refused with the blind-signing error, and no session may
+  // start. (A 44'/9000' root needs no setting: see the tests above.)
+  test.concurrent('sign-hash under 44\'/60\' is refused unless blind signing is enabled', async function () {
+    const sim = new Zemu(m.path)
+    try {
+      await sim.start(defaultOptions(m)) // blind signing OFF
+      const transport = sim.getTransport()
+      const hash = Buffer.from(sha256('Blind signing off'), 'hex')
+
+      const review = transport.send(0x80, 0x04, 0x01, 0x00, Buffer.concat([signingRoot(ETH_COIN), hash]))
+      review.catch(() => {}) // asserted below, once the error screen is dismissed
+
+      // Touch devices render "This transaction cannot be clear-signed"; Nano
+      // devices render "Blind signing must be enabled in Settings".
+      const warning = isTouchDevice(m.name) ? /clear-signed/i : /Blind signing must be/i
+      await sim.waitForText(warning, 20000)
+
+      // Dismiss it: the reply is only sent then (app_reply_error).
+      if (m.name === 'apex_p') {
+        // "Reject Transaction" sits at y~370 on Apex P's 300x400 screen;
+        // zemu 0.69's ConfirmNoButton for Apex P still has Stax coordinates
+        // (y 630, off screen). NoSwipe is direction 0.
+        await sim.fingerTouch({ x: 150, y: 370, delay: 0.25, direction: 0 } as any)
+      } else if (isTouchDevice(m.name)) {
+        // "Reject Transaction", the choice's lower button
+        const nav = new TouchNavigation(m.name, [ButtonKind.ConfirmNoButton])
+        await sim.navigate('.', 'unused', nav.schedule, true, false)
+      } else {
+        await sim.clickBoth()
+      }
+
+      // APDU_CODE_DATA_INVALID, after the "Blind signing not enabled" message
+      await expect(review).rejects.toMatchObject({ statusCode: 0x6984 })
+
+      // No session was started: a suffix has no hash to sign.
+      await expect(transport.send(0x80, 0x04, 0x02, 0x00, pathSuffix(0, 0))).rejects.toMatchObject({
+        statusCode: LedgerError.ExecutionError,
+      })
+    } finally {
+      await sim.close()
+    }
+  })
+})
+
+describe.each(REJECTION_REGRESSION_MODELS)('signHash 44\'/60\' blind signing on [%s]', function (m) {
+  // With the setting on, a 44'/60' sign-hash opens the blind-signing warning,
+  // then the review; once approved, a suffix signs with the EVM key.
+  test('sign-hash under 44\'/60\' works with blind signing enabled', async function () {
+    const sim = new Zemu(m.path)
+    try {
+      await sim.start(defaultOptions(m))
+      const transport = sim.getTransport()
+      await sim.toggleBlindSigning()
+      const hash = Buffer.from(sha256('EVM root Avalanche hash'), 'hex')
+
+      const review = transport.send(0x80, 0x04, 0x01, 0x00, Buffer.concat([signingRoot(ETH_COIN), hash]))
+      await sim.waitUntilScreenIsNot(sim.getMainMenuSnapshot())
+      await approveReview(sim, true)
+      await review
+
+      const signature = await transport.send(0x80, 0x04, 0x02, 0x00, pathSuffix(0, 0))
+      expect(signature.length).toEqual(65 + 2)
     } finally {
       await sim.close()
     }

@@ -69,6 +69,13 @@ fn validator_items(validator: &L1Validator) -> Result<u8, ViewError> {
 }
 
 impl<'b> ConvertSubnetToL1Tx<'b> {
+    /// The item index of the Fee screen in render_item, which is fixed.
+    /// Transaction replaces that screen where the network's AVAX asset id
+    /// is not known.
+    pub fn fee_item(&self) -> Result<u8, ViewError> {
+        Ok(4)
+    }
+
 
     pub fn disable_output_if(&mut self, address: &[u8]) {
         self.base_tx.disable_output_if(address);

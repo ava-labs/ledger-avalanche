@@ -20,12 +20,13 @@ use bolos::{pic_str, PIC};
 use nom::{bytes::complete::take, number::complete::be_u32};
 use zemu_sys::ViewError;
 
+use super::opaque_data::OpaqueData;
 use crate::{
     checked_add,
     handlers::{handle_ui_message, resources::NFT_INFO},
     parser::{
-        Address, AssetId, DisplayableItem, FromBytes, NftInfo, ParserError, ADDRESS_LEN,
-        ETH_ARG_LEN,
+        coreth::native::render_u256, Address, DisplayableItem, FromBytes, NftInfo, ParserError,
+        ETH_ARG_LEN, U64_SIZE,
     },
 };
 
@@ -67,12 +68,25 @@ impl ERC721Info {
 pub struct BaseTransfer<'b> {
     to: Address<'b>,
     from: Address<'b>,
-    asset_id: AssetId<'b>,
+    token_id: &'b [u8; ETH_ARG_LEN],
+}
+
+/// Render an ERC-721 token ID, a uint256, in decimal
+fn render_token_id(
+    token_id: &[u8; ETH_ARG_LEN],
+    title: &mut [u8],
+    message: &mut [u8],
+    page: u8,
+) -> Result<u8, ViewError> {
+    let label = pic_str!(b"TokenID");
+    title[..label.len()].copy_from_slice(label);
+
+    render_u256(token_id, 0, message, page)
 }
 
 impl DisplayableItem for BaseTransfer<'_> {
     fn num_items(&self) -> Result<u8, ViewError> {
-        Ok(3)
+        Ok(4)
     }
 
     fn render_item(
@@ -86,13 +100,20 @@ impl DisplayableItem for BaseTransfer<'_> {
 
         match item_n {
             0 => {
+                let label = pic_str!(b"From");
+                title[..label.len()].copy_from_slice(label);
+
+                // should not panic as address was check
+                self.from.render_eth_address(message, page)
+            }
+            1 => {
                 let label = pic_str!(b"To");
                 title[..label.len()].copy_from_slice(label);
 
                 // should not panic as address was check
                 self.to.render_eth_address(message, page)
             }
-            1 => {
+            2 => {
                 // the name is the host's unless Ledger signed it
                 let verified = pic_str!(b"Collection Name");
                 let unverified = pic_str!(b"NFT (unverified)");
@@ -105,15 +126,7 @@ impl DisplayableItem for BaseTransfer<'_> {
 
                 nft_info.render_collection_name(message, page)
             }
-            2 => {
-                let label = pic_str!(b"TokenID");
-
-                let res = self.asset_id.render_item(0, title, message, page);
-                // Change title from Asse to Token
-                title.iter_mut().for_each(|v| *v = 0);
-                title[..label.len()].copy_from_slice(label);
-                res
-            }
+            3 => render_token_id(self.token_id, title, message, page),
             _ => Err(ViewError::NoData),
         }
     }
@@ -128,16 +141,12 @@ impl<'b> FromBytes<'b> for BaseTransfer<'b> {
         let out = out.as_mut_ptr();
 
         let from = unsafe { &mut *addr_of_mut!((*out).from).cast() };
-        let (rem, address) = take(ETH_ARG_LEN)(input)?;
-
-        //the first N bytes are for padding and are zeros
-        let _ = Address::from_bytes_into(&address[ETH_ARG_LEN - ADDRESS_LEN..], from)?;
+        // the 12 high bytes of the word must be zero
+        let rem = Address::from_abi_word_into(input, from)?;
 
         let to = unsafe { &mut *addr_of_mut!((*out).to).cast() };
-        let (rem, address) = take(ETH_ARG_LEN)(rem)?;
-
-        //the first N bytes are for padding and are zeros
-        let _ = Address::from_bytes_into(&address[ETH_ARG_LEN - ADDRESS_LEN..], to)?;
+        // the 12 high bytes of the word must be zero
+        let rem = Address::from_abi_word_into(rem, to)?;
 
         // do not waste gas
         let to = unsafe { &*to.as_ptr() };
@@ -146,9 +155,15 @@ impl<'b> FromBytes<'b> for BaseTransfer<'b> {
             return Err(ParserError::InvalidAddress.into());
         }
 
-        // Asset/TOKEN id
-        let asset_id = unsafe { &mut *addr_of_mut!((*out).asset_id).cast() };
-        let rem = AssetId::from_bytes_into(rem, asset_id)?;
+        // token id
+        let (rem, token_id) = take(ETH_ARG_LEN)(rem)?;
+        let token_id: &[u8; ETH_ARG_LEN] = token_id
+            .try_into()
+            .map_err(|_| ParserError::UnexpectedError)?;
+
+        unsafe {
+            addr_of_mut!((*out).token_id).write(token_id);
+        }
 
         Ok(rem)
     }
@@ -196,36 +211,42 @@ impl<'b> FromBytes<'b> for TransferFrom<'b> {
 #[cfg_attr(any(test, feature = "derive-debug"), derive(Debug))]
 pub struct SafeTransferFrom<'b> {
     base: BaseTransfer<'b>,
-    data: &'b [u8],
+    /// The decoded `bytes data`, empty for the 3-argument overload
+    data: OpaqueData<'b>,
 }
 
-impl SafeTransferFrom<'_> {
+impl<'b> SafeTransferFrom<'b> {
     pub const SELECTOR: u32 = u32::from_be_bytes([0x42, 0x84, 0x2e, 0x0e]);
     pub const SELECTOR_DATA: u32 = u32::from_be_bytes([0xb8, 0x8d, 0x4f, 0xde]);
-    const CALL_DATA_PREVIEW_LEN: usize = 15;
 
     /// Whether the call passes `bytes data` to the recipient's
-    /// `onERC721Received` hook. Those bytes are not shown, so signing such a
-    /// call is blind signing.
+    /// `onERC721Received` hook. The review shows only the length and hash of
+    /// those bytes, not what they say, so signing such a call is blind
+    /// signing.
     ///
-    /// Only the canonical encoding of an empty `bytes` (its offset, right
-    /// after the four head words, then a zero length) counts as no data;
-    /// anything else, including a non-canonical encoding of empty bytes,
-    /// counts as data.
+    /// `data` holds the decoded bytes (see [`Self::parse_data`]): the
+    /// canonical encoding of an empty `bytes` decodes to nothing and counts
+    /// as no data, while any other encoding is refused by the parser and the
+    /// call falls back to a generic contract call.
     pub fn carries_data(&self) -> bool {
-        let mut empty = [0u8; 2 * ETH_ARG_LEN];
-        empty[ETH_ARG_LEN - 1] = 4 * ETH_ARG_LEN as u8;
-
-        !self.data.is_empty() && self.data != empty
+        !self.data.data().is_empty()
     }
-}
 
-impl<'b> FromBytes<'b> for SafeTransferFrom<'b> {
-    fn from_bytes_into(
+    // offset of the `bytes data` argument: after from, to, tokenId and the
+    // offset word itself
+    const DATA_OFFSET: u8 = 4 * ETH_ARG_LEN as u8;
+
+    /// Parse the arguments of `safeTransferFrom(from, to, tokenId)`, or of
+    /// `safeTransferFrom(from, to, tokenId, data)` when `with_data`.
+    ///
+    /// Every byte of the call must be accounted for: `data` is decoded as
+    /// its standard ABI encoding, with nothing after it.
+    fn parse_into(
         input: &'b [u8],
+        with_data: bool,
         out: &mut MaybeUninit<Self>,
-    ) -> Result<&'b [u8], nom::Err<ParserError>> {
-        crate::sys::zemu_log_stack("ERC721SafeTransferFrom::from_bytes_into\x00");
+    ) -> Result<(), ParserError> {
+        crate::sys::zemu_log_stack("ERC721SafeTransferFrom::parse_into\x00");
 
         // get out pointer
         let out = out.as_mut_ptr();
@@ -234,12 +255,60 @@ impl<'b> FromBytes<'b> for SafeTransferFrom<'b> {
         let base = unsafe { &mut *addr_of_mut!((*out).base).cast() };
         let rem = BaseTransfer::from_bytes_into(input, base)?;
 
-        // data is the remaining bytes
-        unsafe {
-            addr_of_mut!((*out).data).write(rem);
+        let data = if with_data {
+            Self::parse_data(rem)?
+        } else if rem.is_empty() {
+            rem
+        } else {
+            return Err(ParserError::UnexpectedData);
+        };
+
+        // shown as its length and hash, like any other data the review
+        // cannot decode
+        let opaque = unsafe { &mut *addr_of_mut!((*out).data).cast() };
+        OpaqueData::parse_into(data, opaque)
+    }
+
+    /// Decode the ABI encoding of the `bytes data` argument
+    fn parse_data(input: &'b [u8]) -> Result<&'b [u8], ParserError> {
+        let is_small = |word: &[u8]| word[..ETH_ARG_LEN - 1].iter().all(|b| *b == 0);
+
+        let (rem, offset) = take::<_, _, ParserError>(ETH_ARG_LEN)(input)?;
+        if !is_small(offset) || offset[ETH_ARG_LEN - 1] != Self::DATA_OFFSET {
+            return Err(ParserError::UnexpectedData);
         }
 
-        Ok(&rem[rem.len()..])
+        let (rem, len) = take::<_, _, ParserError>(ETH_ARG_LEN)(rem)?;
+        if !len[..ETH_ARG_LEN - U64_SIZE].iter().all(|b| *b == 0) {
+            return Err(ParserError::ValueOutOfRange);
+        }
+        let len = u64::from_be_bytes(
+            len[ETH_ARG_LEN - U64_SIZE..]
+                .try_into()
+                .map_err(|_| ParserError::UnexpectedError)?,
+        );
+        let len = usize::try_from(len).map_err(|_| ParserError::ValueOutOfRange)?;
+
+        let (padding, data) = take::<_, _, ParserError>(len)(rem)?;
+
+        // zero padding up to the next word, and nothing after it
+        if padding.len() != (ETH_ARG_LEN - len % ETH_ARG_LEN) % ETH_ARG_LEN
+            || padding.iter().any(|b| *b != 0)
+        {
+            return Err(ParserError::UnexpectedData);
+        }
+
+        Ok(data)
+    }
+
+    fn num_items(&self) -> Result<u8, ViewError> {
+        // data length and hash, when there is data
+        let data_items = if self.carries_data() {
+            OpaqueData::NUM_ITEMS
+        } else {
+            0
+        };
+        checked_add!(ViewError::Unknown, self.base.num_items()?, data_items)
     }
 }
 
@@ -247,7 +316,7 @@ impl<'b> FromBytes<'b> for SafeTransferFrom<'b> {
 #[cfg_attr(any(test, feature = "derive-debug"), derive(Debug))]
 pub struct Approve<'b> {
     controller: Address<'b>,
-    asset_id: AssetId<'b>,
+    token_id: &'b [u8; ETH_ARG_LEN],
 }
 
 impl Approve<'_> {
@@ -265,20 +334,24 @@ impl<'b> FromBytes<'b> for Approve<'b> {
         let out = out.as_mut_ptr();
 
         let spender = unsafe { &mut *addr_of_mut!((*out).controller).cast() };
-        let (rem, address) = take(ETH_ARG_LEN)(input)?;
-        //the first N bytes are for padding and are zeros
-        let _ = Address::from_bytes_into(&address[ETH_ARG_LEN - ADDRESS_LEN..], spender)?;
+        // the 12 high bytes of the word must be zero
+        let rem = Address::from_abi_word_into(input, spender)?;
 
-        // Get the AssetID
-        let asset = unsafe { &mut *addr_of_mut!((*out).asset_id).cast() };
-        let (rem, raw_asset) = take(ETH_ARG_LEN)(rem)?;
-        let _ = AssetId::from_bytes_into(raw_asset, asset);
+        // token id
+        let (rem, token_id) = take(ETH_ARG_LEN)(rem)?;
+        let token_id: &[u8; ETH_ARG_LEN] = token_id
+            .try_into()
+            .map_err(|_| ParserError::UnexpectedError)?;
 
         // approve(address,uint256) is strictly fixed-arity; any trailing
         // calldata would be covered by the signing hash without being
         // reflected in the review UI.
         if !rem.is_empty() {
             return Err(ParserError::UnexpectedData.into());
+        }
+
+        unsafe {
+            addr_of_mut!((*out).token_id).write(token_id);
         }
 
         Ok(rem)
@@ -307,9 +380,8 @@ impl<'b> FromBytes<'b> for ApprovalForAll<'b> {
         let out = out.as_mut_ptr();
 
         let spender = unsafe { &mut *addr_of_mut!((*out).controller).cast() };
-        let (rem, address) = take(ETH_ARG_LEN)(input)?;
-        //the first N bytes are for padding and are zeros
-        let _ = Address::from_bytes_into(&address[ETH_ARG_LEN - ADDRESS_LEN..], spender)?;
+        // the 12 high bytes of the word must be zero
+        let rem = Address::from_abi_word_into(input, spender)?;
 
         // Get approval
         let (rem, approval) = take(ETH_ARG_LEN)(rem)?;
@@ -468,16 +540,12 @@ impl<'b> ERC721<'b> {
                 let out = output.as_mut_ptr() as *mut SafeTransferFrom__Variant;
                 let item = unsafe { &mut *addr_of_mut!((*out).1).cast() };
 
-                _ = SafeTransferFrom::from_bytes_into(rem, item)?;
-
                 // safeTransferFrom(address,address,uint256) is strictly
                 // fixed-arity: bytes past its arguments would be signed
-                // without being shown. Only the overload taking
-                // `bytes data` carries more.
-                let call = unsafe { item.assume_init_ref() };
-                if selector == SafeTransferFrom::SELECTOR && !call.data.is_empty() {
-                    return Err(ParserError::UnexpectedData);
-                }
+                // without being shown, so parse_into refuses them. Only the
+                // overload taking `bytes data` carries more.
+                let with_data = selector == SafeTransferFrom::SELECTOR_DATA;
+                SafeTransferFrom::parse_into(rem, with_data, item)?;
 
                 //no invalid ptrs
                 unsafe {
@@ -528,9 +596,12 @@ impl<'b> ERC721<'b> {
         message: &mut [u8],
         page: u8,
     ) -> Result<u8, ViewError> {
+        let base_items = this.base.num_items()?;
+
         match item_n {
-            x @ 0.. if x < this.base.num_items()? => {
-                this.base.render_item(item_n, title, message, page)
+            x if x < base_items => this.base.render_item(item_n, title, message, page),
+            x if x < this.num_items()? => {
+                this.data.render_item(x - base_items, title, message, page)
             }
             _ => Err(ViewError::NoData),
         }
@@ -565,14 +636,7 @@ impl<'b> ERC721<'b> {
                 title[..label.len()].copy_from_slice(label);
                 nft_info.render_collection_name(message, page)
             }
-            2 => {
-                let res = this.asset_id.render_item(0, title, message, page);
-                // Chanche title from Asse to Token
-                let label = pic_str!(b"TokenID");
-                title.iter_mut().for_each(|v| *v = 0);
-                title[..label.len()].copy_from_slice(label);
-                res
-            }
+            2 => render_token_id(this.token_id, title, message, page),
             _ => Err(ViewError::NoData),
         }
     }
@@ -620,7 +684,7 @@ impl DisplayableItem for ERC721<'_> {
     fn num_items(&self) -> Result<u8, ViewError> {
         let items = match self {
             ERC721::TransferFrom(t) => t.base.num_items()?,
-            ERC721::SafeTransferFrom(t) => t.base.num_items()?,
+            ERC721::SafeTransferFrom(t) => t.num_items()?,
             ERC721::Approve(_) => 3,
             ERC721::ApprovalForAll(_) => 2,
         };
@@ -730,6 +794,87 @@ mod tests {
         let data = args(APPROVAL_FOR_ALL_ARGS, &[0x01]);
         let mut out = MaybeUninit::<ApprovalForAll>::uninit();
         assert!(ApprovalForAll::from_bytes_into(&data, &mut out).is_err());
+    }
+
+    /// `args` with byte `at` of its 32-byte word `word` set to 0x01
+    fn dirty(hex_str: &str, word: usize, at: usize) -> std::vec::Vec<u8> {
+        let mut v = args(hex_str, &[]);
+        v[word * ETH_ARG_LEN + at] = 0x01;
+        v
+    }
+
+    // V-074: an ABI address word whose 12 high bytes are not zero is signed
+    // as a whole, so it must not be shown as the address in its low bytes.
+    #[test]
+    fn erc721_dirty_address_padding_rejected() {
+        type Parse = fn(&[u8]) -> Result<(), ParserError>;
+        fn transfer_from(data: &[u8]) -> Result<(), ParserError> {
+            let mut out = MaybeUninit::<TransferFrom>::uninit();
+            TransferFrom::from_bytes_into(data, &mut out)
+                .map(|_| ())
+                .map_err(Into::into)
+        }
+        fn safe_transfer_from(data: &[u8]) -> Result<(), ParserError> {
+            let mut out = MaybeUninit::<SafeTransferFrom>::uninit();
+            SafeTransferFrom::parse_into(data, false, &mut out)
+        }
+        fn safe_transfer_from_data(data: &[u8]) -> Result<(), ParserError> {
+            // followed by the canonical encoding of empty bytes
+            let mut data = data.to_vec();
+            data.extend_from_slice(&[0; 2 * ETH_ARG_LEN]);
+            data[4 * ETH_ARG_LEN - 1] = SafeTransferFrom::DATA_OFFSET;
+            let mut out = MaybeUninit::<SafeTransferFrom>::uninit();
+            SafeTransferFrom::parse_into(&data, true, &mut out)
+        }
+        fn approve(data: &[u8]) -> Result<(), ParserError> {
+            let mut out = MaybeUninit::<Approve>::uninit();
+            Approve::from_bytes_into(data, &mut out)
+                .map(|_| ())
+                .map_err(Into::into)
+        }
+        fn approval_for_all(data: &[u8]) -> Result<(), ParserError> {
+            let mut out = MaybeUninit::<ApprovalForAll>::uninit();
+            ApprovalForAll::from_bytes_into(data, &mut out)
+                .map(|_| ())
+                .map_err(Into::into)
+        }
+
+        // (name, parser, arguments, address words)
+        let cases: [(&str, Parse, &str, &[usize]); 5] = [
+            ("transferFrom", transfer_from, TRANSFER_FROM_ARGS, &[0, 1]),
+            (
+                "safeTransferFrom",
+                safe_transfer_from,
+                TRANSFER_FROM_ARGS,
+                &[0, 1],
+            ),
+            (
+                "safeTransferFrom(bytes)",
+                safe_transfer_from_data,
+                TRANSFER_FROM_ARGS,
+                &[0, 1],
+            ),
+            ("approve", approve, APPROVE_ARGS, &[0]),
+            (
+                "setApprovalForAll",
+                approval_for_all,
+                APPROVAL_FOR_ALL_ARGS,
+                &[0],
+            ),
+        ];
+
+        for (name, parse, hex_str, words) in cases {
+            assert_eq!(parse(&args(hex_str, &[])), Ok(()), "{name}");
+            for &word in words {
+                for at in [0, ETH_ARG_LEN - crate::parser::ADDRESS_LEN - 1] {
+                    assert_eq!(
+                        parse(&dirty(hex_str, word, at)),
+                        Err(ParserError::InvalidAddress),
+                        "{name}: word {word} byte {at}"
+                    );
+                }
+            }
+        }
     }
 
     // setApprovalForAll(address,bool) with an arbitrary 32-byte `approved` word.

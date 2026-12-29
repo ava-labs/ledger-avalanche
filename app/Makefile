@@ -151,6 +151,19 @@ include $(CURDIR)/Makefile.erc20
 # Call standard app flags
 include $(CURDIR)/../deps/ledger-zxlib/makefiles/Makefile.platform
 
+# Refuse to build with the app-ethereum signature checks disabled or its test
+# keys trusted, in any build: they let the host choose what the device shows
+# (HAVE_BYPASS_SIGNATURES left the EIP-712 filters unchecked until 2be6f50).
+# HAVE_CHALLENGE_NO_CHECK skips the trusted-name challenge and
+# HAVE_EIP7702_WHITELIST_TEST adds test delegation targets (app-ethereum's
+# makefile_conf/features.mk).
+FORBIDDEN_DEFINES := HAVE_BYPASS_SIGNATURES HAVE_ALLOW_DATA HAVE_%_TEST_KEY HAVE_%_STAGING_KEY \
+                     HAVE_CHALLENGE_NO_CHECK HAVE_EIP7702_WHITELIST_TEST
+DEFINE_NAMES := $(foreach d,$(DEFINES),$(firstword $(subst =, ,$(d))))
+ifneq ($(filter $(FORBIDDEN_DEFINES),$(DEFINE_NAMES)),)
+$(error Forbidden DEFINES: $(filter $(FORBIDDEN_DEFINES),$(DEFINE_NAMES)))
+endif
+
 # Use small buffers for NanoX
 ifeq ($(TARGET_NAME), TARGET_NANOX)
 CFLAGS += -DZXLIB_LIGHT_MODE
